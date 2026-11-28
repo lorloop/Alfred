@@ -9,6 +9,7 @@ import {
   stripReasoning,
 } from './local-client.js';
 import type { VoiceConfiguration, VoiceEvent, VoiceProviderAdapter } from './provider.js';
+import { spokenFrench } from './local-speech.js';
 
 /** PCM au bord de Cornelius : mono PCM16, 16 kHz. */
 export const LOCAL_SAMPLE_RATE = 16_000;
@@ -509,8 +510,11 @@ export function createLocalVoiceAdapter(
           say(text: string) {
             const clean = speakable(text);
             if (!clean) return;
+            const spoken = spokenFrench(clean);
+            // L’écho peut revenir transcrit en chiffres ou en lettres : les deux formes comptent.
             recentSpeech.push(clean);
-            const audio = synthesize(settings.tts, clean, { ...http, signal });
+            if (spoken !== clean) recentSpeech.push(spoken);
+            const audio = synthesize(settings.tts, spoken, { ...http, signal });
             audio.catch(() => {});
             chain = chain.then(async () => {
               const pcm = await audio;

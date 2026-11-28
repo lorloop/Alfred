@@ -9,7 +9,7 @@ Comme avec Mistral, le son du micro passe par le serveur Cornelius (PCM 16 kHz).
 1. **Écoute.** Cornelius détecte la parole au niveau sonore et considère la phrase finie après un silence réglable (700 ms par défaut).
 2. **Transcription.** La phrase part en WAV vers le service d'écoute (Whisper…).
 3. **Réponse.** Le LLM (Qwen3.6…) reçoit la conversation et les mêmes outils que GPT-Live : modules, Home Assistant, agents Hermes, cartes, mémoire, e-mail. Les outils restent exécutés par Cornelius, avec les mêmes autorisations. Par défaut, la réflexion du modèle est coupée pour répondre vite (voir « Réflexion du LLM » plus bas).
-4. **Voix.** Chaque phrase de la réponse est synthétisée dès qu'elle est complète : la suivante se calcule pendant que la première est jouée.
+4. **Voix.** Chaque phrase de la réponse est synthétisée dès qu'elle est complète : la suivante se calcule pendant que la première est jouée. Avant la synthèse, les nombres, heures, températures, pourcentages, prix et unités courantes sont écrits en toutes lettres (« 21,5 °C » devient « vingt et un virgule cinq degrés », « 14h30 » « quatorze heures trente ») : les voix locales lisent mal les chiffres et les symboles. Le texte affiché garde ses chiffres.
 
 Après la conversation, les souvenirs sont extraits par le service « Mémoire » (le LLM par défaut).
 

@@ -12,6 +12,7 @@ import {
   speakable,
 } from '../server/voice/local.js';
 import { apiBase, stripReasoning } from '../server/voice/local-client.js';
+import { cardinal, ordinal, spokenFrench } from '../server/voice/local-speech.js';
 import { createLocalMemoryExtractor } from '../server/voice/local-memory-extractor.js';
 import { testLocalAI } from '../server/local-ai-api.js';
 import { defaultLocalAISettings, LocalAIStore } from '../server/local-ai-store.js';
@@ -116,6 +117,29 @@ test('les phrases partent dès qu’elles sont complètes, sans couper les nombr
   assert.deepEqual(splitter.push(' un manteau !'), []);
   assert.deepEqual(splitter.flush(), ['Prends un manteau !']);
   assert.equal(speakable('Voir **[la météo](https://x.fr)** ici'), 'Voir la météo ici');
+});
+
+test('la voix reçoit les nombres, heures et températures en toutes lettres', () => {
+  const cases: [string, string][] = [
+    ['Il fait 21,5 °C.', 'Il fait vingt et un virgule cinq degrés.'],
+    ['Demain, -3° le matin.', 'Demain, moins trois degrés le matin.'],
+    ['Il est 14h30.', 'Il est quatorze heures trente.'],
+    ['Rendez-vous à 8:05, puis à 1 h.', 'Rendez-vous à huit heures cinq, puis à une heure.'],
+    ['Réveil à 21h21.', 'Réveil à vingt et une heures vingt et une.'],
+    ['Humidité : 85 %.', 'Humidité : quatre-vingt-cinq pour cent.'],
+    ['Vent à 30 km/h.', 'Vent à trente kilomètres heure.'],
+    ['Ça coûte 12,99 €.', 'Ça coûte douze euros quatre-vingt-dix-neuf.'],
+    ['Le 1er mai, la 2e fois.', 'Le premier mai, la deuxième fois.'],
+    ['Il y a 1 200 personnes.', 'Il y a mille deux cents personnes.'],
+    ['Entre 10-12 ans.', 'Entre dix et douze ans.'],
+    ['En 2026, 71 ou 80.', 'En deux mille vingt-six, soixante et onze ou quatre-vingts.'],
+    ['Appelle le 0612.', 'Appelle le zéro six un deux.'],
+    ['Qwen3 lit un mp3.', 'Qwen3 lit un mp3.'],
+  ];
+  for (const [written, said] of cases) assert.equal(spokenFrench(written), said, written);
+  assert.equal(cardinal(200_000), 'deux cent mille');
+  assert.equal(cardinal(91), 'quatre-vingt-onze');
+  assert.equal(ordinal(21), 'vingt et unième');
 });
 
 test('Whisper : les sous-titres inventés sur du silence sont écartés', () => {
