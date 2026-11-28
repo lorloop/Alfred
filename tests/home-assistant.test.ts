@@ -3,19 +3,21 @@ import test, { type TestContext } from 'node:test';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { HomeAssistant, normalizeEntity } from '../server/home-assistant.js';
+import { HomeAssistant, normalizeEntity, sensorReading } from '../server/home-assistant.js';
 import { HomeAssistantRepository } from '../server/home-assistant-store.js';
 import { HOME_ASSISTANT_CUT, HOME_ASSISTANT_UNREACHABLE } from '../server/home-assistant-socket.js';
 import { openDatabase } from '../server/storage.js';
 import { createHttpClient } from '../server/addons/http.js';
 import { validators } from '../shared/validation.js';
+import { DiagnosticLog } from '../server/logs.js';
 import { fakeHomeAssistant, haState } from './helpers/home-assistant.js';
 
 async function fixture(t: TestContext) {
   const fake = await fakeHomeAssistant();
   const db = openDatabase(':memory:');
   const repository = new HomeAssistantRepository(db);
-  const home = new HomeAssistant(repository, createHttpClient());
+  const logs = new DiagnosticLog();
+  const home = new HomeAssistant(repository, createHttpClient(), logs);
   t.after(async () => {
     home.dispose();
     db.close();
@@ -27,7 +29,7 @@ async function fixture(t: TestContext) {
     home.select({ selected, revision: home.view().revision });
     return home.setAccess({ enabled, revision: home.view().revision });
   };
-  return { fake, db, repository, home, select };
+  return { fake, db, repository, home, select, logs };
 }
 const command = (
   entityId = 'light.salon',
@@ -108,6 +110,71 @@ test('alias Assist chargés, filtrés pour Luna et actualisés sans copier les a
   assert.deepEqual(salon()?.aliases, ['Après reconnexion']);
 });
 
+const announced = (logs: DiagnosticLog) =>
+  logs
+    .snapshot()
+    .entries.filter((entry) => entry.event === 'Nouvel appareil Home Assistant à cocher')
+    .map((entry) => entry.details.entityId);
+
+test('un appareil apparu dans Home Assistant est signalé « nouveau » jusqu’au choix des appareils', async (t) => {
+  const f = await fixture(t);
+  // Première connexion : tout le catalogue est connu.
+  assert.deepEqual(f.home.view().newEntities, []);
+  f.select(['light.salon']);
+  f.fake.states.set('switch.gyrophare', haState('switch.gyrophare'));
+  f.fake.emit(f.fake.states.get('switch.gyrophare')!);
+  await until(() => f.home.view().entities.some((entity) => entity.id === 'switch.gyrophare'));
+  assert.deepEqual(f.home.view().newEntities, ['switch.gyrophare']);
+  assert.deepEqual(announced(f.logs), ['switch.gyrophare']);
+  // Signalé, jamais utilisable sans être coché.
+  assert.ok(!JSON.stringify(f.home.tools()).includes('switch.gyrophare'));
+  // Les autorisations et une reconnexion à la même adresse ne valent pas examen.
+  f.home.setAccess({ enabled: false, revision: f.home.view().revision });
+  f.home.setAccess({ knownPeopleOnly: true, revision: f.home.view().revision });
+  await f.home.configure({ url: f.fake.url, revision: f.home.view().revision });
+  assert.deepEqual(f.home.view().newEntities, ['switch.gyrophare']);
+  // Un nouvel état du même appareil n’ajoute pas de ligne au journal.
+  f.fake.emit({ ...f.fake.states.get('switch.gyrophare')!, state: 'on' });
+  await until(
+    () => f.home.view().entities.find((e) => e.id === 'switch.gyrophare')?.state === 'on',
+  );
+  assert.deepEqual(announced(f.logs), ['switch.gyrophare']);
+  // L’enregistrement de la sélection vaut « vu », même après un redémarrage.
+  f.home.select({ selected: ['light.salon'], revision: f.home.view().revision });
+  assert.deepEqual(f.home.view().newEntities, []);
+  const restored = new HomeAssistant(f.repository, createHttpClient());
+  assert.deepEqual(restored.view().newEntities, []);
+  restored.dispose();
+});
+
+test('un appareil déjà connu qui disparaît puis revient n’est pas nouveau', async (t) => {
+  const f = await fixture(t);
+  f.select(['light.salon']);
+  // Rechargement d’une intégration : l’entité est retirée puis réapparaît.
+  for (const id of ['light.salon', 'switch.bureau']) {
+    f.fake.emit(null, id);
+    await until(() => !f.home.view().entities.some((entity) => entity.id === id));
+    f.fake.emit(f.fake.states.get(id)!);
+    await until(() => f.home.view().entities.some((entity) => entity.id === id));
+  }
+  assert.deepEqual(f.home.view().newEntities, []);
+  assert.deepEqual(announced(f.logs), []);
+});
+
+test('un appareil ajouté pendant un arrêt est signalé et journalisé à la reconnexion', async (t) => {
+  const f = await fixture(t);
+  f.select(['light.salon']);
+  f.home.dispose();
+  f.fake.states.set('switch.gyrophare', haState('switch.gyrophare'));
+  const logs = new DiagnosticLog();
+  const restored = new HomeAssistant(f.repository, createHttpClient(), logs);
+  t.after(() => restored.dispose());
+  restored.start();
+  await until(() => restored.view().connected);
+  assert.deepEqual(restored.view().newEntities, ['switch.gyrophare']);
+  assert.deepEqual(announced(logs), ['switch.gyrophare']);
+});
+
 test('lecture individuelle des alias si la lecture groupée est indisponible', async (t) => {
   const f = await fixture(t);
   f.select(['light.salon']);
@@ -157,6 +224,372 @@ test('commande précise, luminosité et retour confirmé par un état réel', as
   const read = await f.home.run(command('light.salon', 'read'), signal());
   assert.equal(read.result?.confirmed, true);
   assert.equal(f.fake.calls.length, 1);
+});
+
+test('couleur et blanc d’une lumière : envoyés, relus et confirmés', async (t) => {
+  const f = await fixture(t);
+  f.fake.states.set('light.ruban', {
+    entity_id: 'light.ruban',
+    state: 'off',
+    last_updated: new Date().toISOString(),
+    attributes: {
+      friendly_name: 'Ruban LED',
+      supported_color_modes: ['hs', 'color_temp'],
+      brightness: 200,
+      min_color_temp_kelvin: 2200,
+      max_color_temp_kelvin: 6500,
+    } as ReturnType<typeof haState>['attributes'],
+  });
+  await f.home.refresh();
+  const ruban = f.home.view().entities.find((entity) => entity.id === 'light.ruban');
+  assert.equal(ruban?.color, true);
+  assert.equal(ruban?.colorTemp, true);
+  // Une lampe sans couleur ne l’annonce pas.
+  assert.equal(
+    f.home.view().entities.find((entity) => entity.id === 'light.salon')?.color,
+    undefined,
+  );
+  f.select(['light.ruban', 'light.salon']);
+  const [control] = f.home.tools();
+  assert.match(control!.description, /"id":"light\.ruban"[^}]*"color":true,"colorTemp":true/u);
+  assert.deepEqual((control!.parameters as { required: string[] }).required, [
+    'entityId',
+    'action',
+    'brightnessPct',
+    'rgbColor',
+    'colorTempKelvin',
+  ]);
+
+  const red = await f.home.run(
+    { ...command('light.ruban'), rgbColor: [255, 0, 0], colorTempKelvin: null },
+    signal(),
+  );
+  assert.equal(red.status, 'succeeded');
+  assert.equal(red.result?.confirmed, true, red.summary);
+  assert.deepEqual(f.fake.calls.at(-1), {
+    path: '/api/services/light/turn_on',
+    body: { entity_id: 'light.ruban', rgb_color: [255, 0, 0] },
+  });
+
+  // Blanc demandé hors de la plage de l’ampoule : ramené à sa limite, puis confirmé.
+  const warm = await f.home.run(
+    { ...command('light.ruban'), rgbColor: null, colorTempKelvin: 1800 },
+    signal(),
+  );
+  assert.equal(warm.result?.confirmed, true, warm.summary);
+  assert.deepEqual(f.fake.calls.at(-1)?.body, {
+    entity_id: 'light.ruban',
+    color_temp_kelvin: 2200,
+  });
+
+  // Une couleur jamais atteinte n’est pas confirmée.
+  f.fake.options.apply = false;
+  const blue = await f.home.run(
+    { ...command('light.ruban'), rgbColor: [0, 60, 255], colorTempKelvin: null },
+    signal(),
+  );
+  assert.equal(blue.result?.accepted, true);
+  assert.equal(blue.result?.confirmed, false);
+});
+
+test('couleur refusée sans effet : lampe sans couleur, extinction, couleur et blanc ensemble', async (t) => {
+  const f = await fixture(t);
+  f.select();
+  for (const args of [
+    { ...command('light.salon'), rgbColor: [255, 0, 0] },
+    { ...command('light.salon'), colorTempKelvin: 2700 },
+    { ...command('switch.bureau'), rgbColor: [255, 0, 0] },
+    { ...command('light.salon', 'turn_off'), rgbColor: [255, 0, 0] },
+    { ...command('light.salon'), rgbColor: [255, 0] },
+    { ...command('light.salon'), rgbColor: [256, 0, 0] },
+    { ...command('light.salon'), colorTempKelvin: 100 },
+  ])
+    assert.equal((await f.home.run(args, signal())).status, 'failed', JSON.stringify(args));
+  f.fake.states.set('light.ruban', {
+    entity_id: 'light.ruban',
+    state: 'off',
+    last_updated: new Date().toISOString(),
+    attributes: {
+      friendly_name: 'Ruban LED',
+      supported_color_modes: ['hs', 'color_temp'],
+    } as ReturnType<typeof haState>['attributes'],
+  });
+  await f.home.refresh();
+  f.select(['light.ruban']);
+  const both = await f.home.run(
+    { ...command('light.ruban'), rgbColor: [255, 0, 0], colorTempKelvin: 2700 },
+    signal(),
+  );
+  assert.equal(both.status, 'failed');
+  assert.equal(f.fake.calls.length, 0);
+});
+
+test('modes, ventilateurs, scripts et scènes : commandés et confirmés à leur façon', async (t) => {
+  const f = await fixture(t);
+  const at = new Date(Date.now() - 60_000).toISOString();
+  for (const [id, state] of [
+    ['input_boolean.mode_nuit', 'off'],
+    ['fan.bureau', 'off'],
+    ['script.allumage_bureau', 'off'],
+    ['scene.soiree', 'unknown'],
+  ] as const) {
+    f.fake.states.set(id, { ...haState(id, state), last_updated: at });
+  }
+  await f.home.refresh();
+  const ids = ['input_boolean.mode_nuit', 'fan.bureau', 'script.allumage_bureau', 'scene.soiree'];
+  f.select(ids);
+  const [control] = f.home.tools();
+  assert.equal(control!.name, 'home_assistant__control');
+  for (const id of ids) assert.ok(control!.description.includes(id), id);
+  assert.match(control!.description, /une scène s’active avec turn_on et n’a pas de turn_off/u);
+
+  for (const id of ['input_boolean.mode_nuit', 'fan.bureau']) {
+    const on = await f.home.run(command(id), signal());
+    assert.equal(on.result?.confirmed, true, id + ' : ' + on.summary);
+    assert.equal(f.fake.states.get(id)?.state, 'on');
+  }
+  // Un script court repasse aussitôt à « off » : la mise à jour de l’état confirme le lancement.
+  const script = await f.home.run(command('script.allumage_bureau'), signal());
+  assert.equal(script.result?.confirmed, true, script.summary);
+  assert.equal(f.fake.states.get('script.allumage_bureau')?.state, 'off');
+  // Une scène jamais activée (« unknown ») s’active ; son état devient l’heure d’activation.
+  const scene = await f.home.run(command('scene.soiree'), signal());
+  assert.equal(scene.result?.confirmed, true, scene.summary);
+  assert.deepEqual(f.fake.calls.at(-1), {
+    path: '/api/services/scene/turn_on',
+    body: { entity_id: 'scene.soiree' },
+  });
+  const calls = f.fake.calls.length;
+  const off = await f.home.run(command('scene.soiree', 'turn_off'), signal());
+  assert.equal(off.status, 'failed');
+  assert.equal(off.error?.code, 'invalid_params');
+  assert.equal(f.fake.calls.length, calls);
+  // Un mode n’est plus un capteur : pas d’outil de lecture pour lui.
+  assert.equal(f.home.tools().length, 1);
+});
+
+test('thermostat : consigne ramenée au pas et à la plage, envoyée puis confirmée', async (t) => {
+  const f = await fixture(t);
+  const thermostat = (state: string) => ({
+    entity_id: 'climate.bureau',
+    state,
+    last_updated: new Date().toISOString(),
+    attributes: {
+      friendly_name: 'Thermostat bureau',
+      current_temperature: 18.4,
+      temperature: 19,
+      min_temp: 7,
+      max_temp: 25,
+      target_temp_step: 0.5,
+    } as unknown as ReturnType<typeof haState>['attributes'],
+  });
+  f.fake.states.set('climate.bureau', thermostat('heat'));
+  await f.home.refresh();
+  f.select(['climate.bureau', 'light.salon']);
+  // Désactivé par défaut : un thermostat coché est seulement lu.
+  assert.equal(f.home.view().climateControl, false);
+  assert.ok(!f.home.tools().some((tool) => tool.name === 'home_assistant__climate'));
+  const refused = await f.home.run(
+    { entityId: 'climate.bureau', temperature: 20 },
+    signal(),
+    'home_assistant__climate',
+  );
+  assert.equal(refused.error?.code, 'forbidden');
+  f.home.setAccess({ climateControl: true, revision: f.home.view().revision });
+  assert.equal(f.repository.get().climateControl, true);
+  const names = f.home.tools().map((tool) => tool.name);
+  assert.deepEqual(names, [
+    'home_assistant__control',
+    'home_assistant__read',
+    'home_assistant__climate',
+  ]);
+  assert.ok(f.home.handles('home_assistant__climate'));
+  const climate = f.home.tools().find((tool) => tool.name === 'home_assistant__climate')!;
+  assert.match(climate.description, /"id":"climate\.bureau"[^}]*"min":7,"max":25/u);
+
+  const set = await f.home.run(
+    { entityId: 'climate.bureau', temperature: 20.3 },
+    signal(),
+    'home_assistant__climate',
+  );
+  assert.equal(set.status, 'succeeded', set.summary);
+  assert.equal(set.result?.confirmed, true);
+  assert.equal(set.result?.temperature, 20.5);
+  assert.match(set.summary, /20,5 °C/u);
+  assert.deepEqual(f.fake.calls.at(-1), {
+    path: '/api/services/climate/set_temperature',
+    body: { entity_id: 'climate.bureau', temperature: 20.5 },
+  });
+  // Au-delà de la plage du thermostat : ramenée à son maximum.
+  const hot = await f.home.run(
+    { entityId: 'climate.bureau', temperature: 30 },
+    signal(),
+    'home_assistant__climate',
+  );
+  assert.equal(hot.result?.temperature, 25);
+  // Le thermostat reste lisible comme un capteur.
+  const read = await f.home.run({ entityId: 'climate.bureau' }, signal(), 'home_assistant__read');
+  assert.equal(read.status, 'succeeded');
+});
+
+test('thermostat : non coché, arrêté ou hors limites, aucune consigne envoyée', async (t) => {
+  const f = await fixture(t);
+  f.fake.states.set('climate.bureau', {
+    entity_id: 'climate.bureau',
+    state: 'off',
+    last_updated: new Date().toISOString(),
+    attributes: { friendly_name: 'Thermostat bureau', temperature: 19 } as unknown as ReturnType<
+      typeof haState
+    >['attributes'],
+  });
+  await f.home.refresh();
+  const run = (args: unknown) => f.home.run(args, signal(), 'home_assistant__climate');
+  f.select(['light.salon']);
+  f.home.setAccess({ climateControl: true, revision: f.home.view().revision });
+  assert.equal(
+    (await run({ entityId: 'climate.bureau', temperature: 20 })).error?.code,
+    'forbidden',
+  );
+  f.select(['climate.bureau']);
+  // Un thermostat arrêté n’est pas rallumé en douce par une consigne.
+  assert.equal(
+    (await run({ entityId: 'climate.bureau', temperature: 20 })).error?.code,
+    'invalid_params',
+  );
+  for (const args of [
+    { entityId: 'climate.bureau', temperature: 60 },
+    { entityId: 'climate.bureau', temperature: '20' },
+    { entityId: 'light.salon', temperature: 20 },
+    { entityId: 'climate.bureau', temperature: 20, hvacMode: 'heat' },
+  ])
+    assert.equal((await run(args)).status, 'failed', JSON.stringify(args));
+  assert.equal(f.fake.calls.length, 0);
+});
+
+test('thermostat : pas absent, plage seule et relecture impossible après accusé', async (t) => {
+  const f = await fixture(t);
+  const thermostat = (attributes: Record<string, unknown>) => ({
+    entity_id: 'climate.bureau',
+    state: 'heat',
+    last_updated: new Date().toISOString(),
+    attributes: { friendly_name: 'Thermostat bureau', ...attributes } as unknown as ReturnType<
+      typeof haState
+    >['attributes'],
+  });
+  const run = (temperature: number) =>
+    f.home.run({ entityId: 'climate.bureau', temperature }, signal(), 'home_assistant__climate');
+  f.fake.states.set('climate.bureau', thermostat({ temperature: 19, target_temp_step: 0 }));
+  await f.home.refresh();
+  f.select(['climate.bureau']);
+  f.home.setAccess({ climateControl: true, revision: f.home.view().revision });
+  // Pas nul (ou absent) : arrondi au demi-degré, jamais NaN, et le thermostat qui arrondit
+  // lui-même au degré est confirmé avec la valeur qu’il a retenue.
+  f.fake.options.climateWholeDegrees = true;
+  const rounded = await run(20.3);
+  assert.deepEqual(f.fake.calls.at(-1)?.body, { entity_id: 'climate.bureau', temperature: 20.5 });
+  assert.equal(rounded.result?.confirmed, true, rounded.summary);
+  assert.equal(rounded.result?.temperature, 21);
+  assert.match(rounded.summary, /21 °C/u);
+  f.fake.options.climateWholeDegrees = false;
+
+  // Réglé par une plage : refusé avec un message clair, rien n’est envoyé.
+  f.fake.states.set(
+    'climate.bureau',
+    thermostat({ target_temp_low: 18, target_temp_high: 22, target_temp_step: 0.5 }),
+  );
+  const calls = f.fake.calls.length;
+  const range = await run(20);
+  assert.equal(range.error?.code, 'invalid_params');
+  assert.match(range.summary, /plage/u);
+  assert.equal(f.fake.calls.length, calls);
+
+  // Accusé 2xx puis relecture impossible : la consigne est dite acceptée, pas incertaine.
+  f.fake.states.set('climate.bureau', thermostat({ temperature: 19, target_temp_step: 0.5 }));
+  f.fake.options.apply = false;
+  let reads = 0;
+  const http = createHttpClient();
+  const failingRead = new HomeAssistant(
+    f.repository,
+    {
+      ...http,
+      fetch: (request) =>
+        request.url.includes('/api/states/') && ++reads > 1
+          ? Promise.reject(new Error('lecture coupée'))
+          : http.fetch(request),
+    },
+    undefined,
+    50,
+  );
+  t.after(() => failingRead.dispose());
+  const accepted = await failingRead.run(
+    { entityId: 'climate.bureau', temperature: 21 },
+    signal(),
+    'home_assistant__climate',
+  );
+  assert.equal(accepted.status, 'unknown');
+  assert.equal(accepted.result?.accepted, true);
+  assert.match(accepted.summary, /Consigne acceptée ; lecture de l’état impossible/u);
+});
+
+test('thermostat sans pas annoncé : relire l’ancienne consigne ne confirme rien', async (t) => {
+  const f = await fixture(t);
+  f.fake.states.set('climate.bureau', {
+    entity_id: 'climate.bureau',
+    state: 'heat',
+    last_updated: new Date().toISOString(),
+    attributes: { friendly_name: 'Thermostat bureau', temperature: 20 } as unknown as ReturnType<
+      typeof haState
+    >['attributes'],
+  });
+  await f.home.refresh();
+  f.select(['climate.bureau']);
+  f.home.setAccess({ climateControl: true, revision: f.home.view().revision });
+  const quick = new HomeAssistant(f.repository, createHttpClient(), undefined, 50);
+  t.after(() => quick.dispose());
+  // Home Assistant accuse réception mais n’applique rien : 20 reste dans la marge de 20,5.
+  f.fake.options.apply = false;
+  const ignored = await quick.run(
+    { entityId: 'climate.bureau', temperature: 20.5 },
+    signal(),
+    'home_assistant__climate',
+  );
+  assert.equal(ignored.result?.accepted, true);
+  assert.equal(ignored.result?.confirmed, false, ignored.summary);
+  // Appliquée, la nouvelle valeur confirme.
+  f.fake.options.apply = true;
+  const applied = await quick.run(
+    { entityId: 'climate.bureau', temperature: 20.5 },
+    signal(),
+    'home_assistant__climate',
+  );
+  assert.equal(applied.result?.confirmed, true, applied.summary);
+  assert.equal(applied.result?.temperature, 20.5);
+});
+
+test('thermostat réservé aux personnes reconnues : outil masqué et appel refusé', async (t) => {
+  const f = await fixture(t);
+  f.fake.states.set('climate.bureau', {
+    entity_id: 'climate.bureau',
+    state: 'heat',
+    last_updated: new Date().toISOString(),
+    attributes: { friendly_name: 'Thermostat bureau', temperature: 19 } as unknown as ReturnType<
+      typeof haState
+    >['attributes'],
+  });
+  await f.home.refresh();
+  f.select(['climate.bureau']);
+  f.home.setAccess({ climateControl: true, revision: f.home.view().revision });
+  f.home.setAccess({ knownPeopleOnly: true, revision: f.home.view().revision });
+  assert.ok(!f.home.tools(false).some((tool) => tool.name === 'home_assistant__climate'));
+  assert.ok(f.home.tools(true).some((tool) => tool.name === 'home_assistant__climate'));
+  const refused = await f.home.run(
+    { entityId: 'climate.bureau', temperature: 20 },
+    signal(),
+    'home_assistant__climate',
+    false,
+  );
+  assert.equal(refused.error?.code, 'forbidden');
+  assert.equal(f.fake.calls.length, 0, 'aucune consigne ne part vers Home Assistant');
 });
 
 test('un appareil qui remonte son état en différé est quand même confirmé', async (t) => {
@@ -267,7 +700,8 @@ test('une nouvelle adresse exige son propre jeton et efface les autorisations pr
 test('normalisation ne propose jamais une luminosité pour un interrupteur ou une lampe on/off', () => {
   assert.equal(normalizeEntity(haState('switch.bureau', 'on', true))?.brightness, false);
   assert.equal(normalizeEntity(haState('light.simple'))?.brightness, false);
-  assert.equal(normalizeEntity(haState('script.scene')), null);
+  // Les automatisations restent hors de portée : seuls les scripts et scènes se déclenchent.
+  assert.equal(normalizeEntity(haState('automation.reveil')), null);
 });
 
 test('les commandes administrateur sont indépendantes de Luna sans étendre ses autorisations', async (t) => {
@@ -398,8 +832,15 @@ test('import Assist : règles d’exposition par défaut de Home Assistant et pl
     f.fake.emit(state);
     f.fake.registry.push({ entity_id: state.entity_id, options: {} });
   }
+  // Ventilateurs et scènes : exposés par défaut, donc précochés ; scripts et modes : non.
+  for (const id of ['fan.salon', 'scene.soiree', 'script.reveil', 'input_boolean.mode_nuit']) {
+    const state = haState(id, id.startsWith('scene.') ? new Date().toISOString() : 'off');
+    f.fake.states.set(id, state);
+    f.fake.emit(state);
+    f.fake.registry.push({ entity_id: id, options: {} });
+  }
   f.fake.registry.push({ entity_id: 'lock.porte', options: {} });
-  await until(() => f.home.view().entities.length === 10);
+  await until(() => f.home.view().entities.length === 14);
   let result = await f.home.assistSelection();
   // Expositions explicites, puis domaines et classes exposés par défaut par Home Assistant.
   assert.deepEqual(
@@ -409,6 +850,8 @@ test('import Assist : règles d’exposition par défaut de Home Assistant et pl
       'light.default',
       'sensor.salon_temperature',
       'binary_sensor.porte_entree',
+      'fan.salon',
+      'scene.soiree',
     ]),
   );
 
@@ -419,7 +862,7 @@ test('import Assist : règles d’exposition par défaut de Home Assistant et pl
     f.fake.emit(state);
     f.fake.registry.push({ entity_id: state.entity_id, options: {} });
   }
-  await until(() => f.home.view().entities.length === 130);
+  await until(() => f.home.view().entities.length === 134);
   result = await f.home.assistSelection();
   assert.equal(result.selected.length, 100);
   assert.equal(result.selected[0], 'light.salon');
@@ -519,4 +962,50 @@ test('adresse injoignable et coupure en cours d’utilisation ont chacune leur m
   // Les nouveaux essais échouent aussi, sans mettre l’adresse en cause.
   await delay(1_300);
   assert.equal(home.view().error, HOME_ASSISTANT_CUT);
+});
+
+test('gestes satellite : lampes sélectionnées sans identité, protection vocale et révocation conservées', async (t) => {
+  const f = await fixture(t);
+  f.select();
+  f.home.setAccess({ knownPeopleOnly: true, revision: f.home.view().revision });
+  const voice = await f.home.run(command(), signal(), 'home_assistant__control', false);
+  assert.equal(voice.status, 'failed');
+  assert.equal(f.fake.calls.length, 0);
+  const gesture = await f.home.runSatelliteGesture(command(), signal());
+  assert.equal(gesture.result?.confirmed, true);
+  assert.equal(f.home.view().knownPeopleOnly, true);
+  const count = f.fake.calls.length;
+  for (const args of [
+    command('light.cachee'),
+    command('lock.door'),
+    command('cover.office', 'open_cover'),
+    command('light.salon', 'toggle'),
+    command('light.salon', 'turn_on', 50),
+  ]) {
+    assert.equal((await f.home.runSatelliteGesture(args, signal())).status, 'failed');
+  }
+  assert.equal(f.fake.calls.length, count);
+  f.home.setAccess({ enabled: false, revision: f.home.view().revision });
+  assert.equal((await f.home.runSatelliteGesture(command(), signal())).status, 'failed');
+  assert.equal(f.fake.calls.length, count);
+});
+
+test('l’heure de fin lue à un capteur suit le fuseau du foyer', () => {
+  const entity: Parameters<typeof sensorReading>[0] = {
+    id: 'sensor.lave_linge_fin',
+    name: 'Fin du lave-linge',
+    aliases: [],
+    domain: 'sensor',
+    state: '2026-01-15T12:00:00.000Z',
+    brightness: false,
+    brightnessPct: null,
+    observedAt: null,
+    deviceClass: 'timestamp',
+  };
+  const now = Date.parse('2026-01-15T11:30:00.000Z');
+  // Sans réglage, le fuseau de Paris ; sinon celui du foyer (CORNELIUS_TIMEZONE).
+  assert.equal(sensorReading(entity, now).endsAtLocal, '13:00');
+  const montreal = sensorReading(entity, now, 'America/Montreal');
+  assert.equal(montreal.endsAtLocal, '07:00');
+  assert.equal(montreal.remainingMinutes, 30);
 });

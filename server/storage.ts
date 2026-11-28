@@ -1,8 +1,17 @@
+import { voiceUsageMigration } from './voice-usage.js';
+import { satelliteGesturesMigration } from './satellite-gestures.js';
+import { googlePhotosMigration } from './google-photos.js';
+import { customProviderMigration } from './custom-provider.js';
 import { isVoiceProvider, type VoiceProvider } from '../shared/voice-provider.js';
 import { localAIActive, setLocalAIActive } from './local-ai-store.js';
-import { ORB_SCALE_MAX, ORB_SCALE_MIN } from '../shared/display.js';
+import { ORB_SCALE_DEFAULT, ORB_SCALE_MAX, ORB_SCALE_MIN } from '../shared/display.js';
 import { DEFAULT_CARD_SETTINGS, type CardSettings } from '../shared/cards.js';
 import { DEFAULT_LIVE_VOICE, isLiveVoice, type LiveVoice } from '../shared/voices.js';
+import {
+  isDelegationModel,
+  liveBaseUrlError,
+  normalizeLiveBaseUrl,
+} from '../shared/live-endpoint.js';
 import { openingFromSettings, sameOpeningSettings, settingsForOpening } from '../shared/opening.js';
 import {
   DEFAULT_PRESENCE_TIMINGS,
@@ -38,6 +47,7 @@ import { addonRefsMigration } from './addons/migrations.js';
 import { adminPasswordMigration } from './admin-password.js';
 import { secretsMigration } from './secrets.js';
 import { mailMigration, mailRecipientsMigration } from './mail-store.js';
+import { alarmsMigration } from './alarms-store.js';
 import { trustedDevicesMigration } from './trusted-devices.js';
 import { satellitesMigration } from './satellites-store.js';
 import {
@@ -408,6 +418,55 @@ export const migrations: readonly string[] = [
     provider TEXT NOT NULL DEFAULT 'openai' CHECK (provider IN ('openai', 'mistral'))
   ) STRICT;
   INSERT OR IGNORE INTO voice_provider_preferences (id) VALUES (1);`,
+  customProviderMigration,
+  // Alarmes, minuteurs et rappels : réglages du foyer et échéances, par personne.
+  alarmsMigration,
+  // Fermeture après la première réponse : désactivée, le comportement existant reste.
+  `CREATE TABLE IF NOT EXISTS reply_close_preferences (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1))
+  ) STRICT;
+  INSERT OR IGNORE INTO reply_close_preferences (id) VALUES (1);`,
+  // Serveur Live compatible (vide : .env, sinon OpenAI) et modèle de délégation imposé
+  // (vide : celui du mode). Validés par le code (shared/live-endpoint.ts).
+  `CREATE TABLE IF NOT EXISTS live_preferences (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    base_url TEXT NOT NULL DEFAULT '',
+    delegation_model TEXT NOT NULL DEFAULT ''
+  ) STRICT;
+  INSERT OR IGNORE INTO live_preferences (id) VALUES (1);`,
+  // Fin de parole propre à un satellite : sans ligne, celle du foyer.
+  `CREATE TABLE IF NOT EXISTS satellite_silence (
+    satellite_id TEXT PRIMARY KEY REFERENCES satellites(id) ON DELETE CASCADE,
+    delay_ms INTEGER NOT NULL CHECK (delay_ms BETWEEN 3000 AND 300000)
+  ) STRICT;`,
+  // Temps de conversation par jour et prix par minute saisi (aucun par défaut).
+  voiceUsageMigration,
+  // La première PR utilisait l’index désormais réservé aux alarmes.
+  `${alarmsMigration}
+${satelliteGesturesMigration}`,
+  // L'ancienne PR Google Photos utilisait le même numéro que customProviderMigration.
+  // Les deux migrations sont rejouables : assurer les deux tables préserve aussi ces bases.
+  `${customProviderMigration}
+${googlePhotosMigration}`,
+  // input_boolean passe de la lecture à la commande : une sélection faite pour lire un mode ne
+  // devient pas une autorisation de le changer. Ces entités sont décochées, à recocher.
+  `UPDATE home_assistant SET
+    selected = (
+      SELECT json_group_array(value) FROM json_each(home_assistant.selected)
+      WHERE substr(value, 1, 14) <> 'input_boolean.'
+    ),
+    revision = revision + 1
+  WHERE EXISTS (
+    SELECT 1 FROM json_each(home_assistant.selected)
+    WHERE substr(value, 1, 14) = 'input_boolean.'
+  );`,
+  // Consigne des thermostats : désactivée, un thermostat coché pour être lu ne devient pas réglable.
+  `CREATE TABLE IF NOT EXISTS home_assistant_climate (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1))
+  ) STRICT;
+  INSERT OR IGNORE INTO home_assistant_climate (id) VALUES (1);`,
 ];
 
 /** The server owns this connection. Backups include WAL changes via SQLite itself. */
@@ -639,6 +698,28 @@ export class SessionPreferences {
       )
       .run(settings.maxCards, Number(settings.compactSecondary), settings.lifetimeMs);
   }
+  getLiveBaseUrl(): string {
+    const value = this.db
+      .prepare('SELECT base_url FROM live_preferences WHERE id = 1')
+      .get()?.base_url;
+    return typeof value === 'string' && !liveBaseUrlError(value) ? value : '';
+  }
+  setLiveBaseUrl(baseUrl: string): void {
+    if (liveBaseUrlError(baseUrl)) throw new Error('Adresse du serveur Live invalide.');
+    this.db
+      .prepare('UPDATE live_preferences SET base_url = ? WHERE id = 1')
+      .run(normalizeLiveBaseUrl(baseUrl));
+  }
+  getDelegationModel(): string {
+    const value = this.db
+      .prepare('SELECT delegation_model FROM live_preferences WHERE id = 1')
+      .get()?.delegation_model;
+    return isDelegationModel(value) ? value : '';
+  }
+  setDelegationModel(model: string): void {
+    if (!isDelegationModel(model)) throw new Error('Modèle de délégation invalide.');
+    this.db.prepare('UPDATE live_preferences SET delegation_model = ? WHERE id = 1').run(model);
+  }
   getVoiceProvider(): VoiceProvider {
     if (localAIActive(this.db)) return 'local';
     const value = this.db
@@ -663,7 +744,7 @@ export class SessionPreferences {
   getOrbScale(): number {
     return Number(
       this.db.prepare('SELECT orb_scale FROM display_preferences WHERE id = 1').get()?.orb_scale ??
-        100,
+        ORB_SCALE_DEFAULT,
     );
   }
   setOrbScale(scale: number): void {
@@ -775,6 +856,18 @@ export class SessionPreferences {
         'UPDATE listening_preferences SET silence_close = ?, silence_close_ms = ? WHERE id = 1',
       )
       .run(Number(settings.enabled), settings.delayMs);
+  }
+  /** Fermeture dès la fin de la première réponse de Cornelius. */
+  getReplyClose(): boolean {
+    return (
+      this.db.prepare('SELECT enabled FROM reply_close_preferences WHERE id = 1').get()?.enabled ===
+      1
+    );
+  }
+  setReplyClose(enabled: boolean): void {
+    this.db
+      .prepare('UPDATE reply_close_preferences SET enabled = ? WHERE id = 1')
+      .run(Number(enabled));
   }
   /** Mode voix : la caméra reconnaît la personne qui a dit « Cornelius ». */
   getVoiceRecognition(): boolean {

@@ -1,3 +1,6 @@
+import type { VoiceUsageView } from '../shared/voice-usage';
+import type { GooglePhotosSettings, GooglePhotosView } from '../shared/google-photos';
+import type { CustomProviderSettings, CustomProviderView } from '../shared/custom-provider';
 import type { Opening } from '../shared/opening';
 import type {
   DevicesStatus,
@@ -17,6 +20,7 @@ import type {
 } from '../shared/types';
 import type { DelegationMode } from '../shared/delegation';
 import type { LocalAISettings, LocalAITestResult, LocalAIView } from '../shared/local-ai';
+import type { LiveEndpointView } from '../shared/live-endpoint';
 import type { CardSettings } from '../shared/cards';
 import type { AdmissionSound } from '../shared/admission-sound';
 import type { GreetingMode, SilenceClose } from '../shared/conversation';
@@ -40,10 +44,12 @@ import type { HomeAssistantCommand, HomeAssistantView } from '../shared/home-ass
 import type { AgentAdminView, AgentConnectionInput, AgentTaskView } from '../shared/agents';
 import type { ToolResult } from '../shared/addons';
 import type { MailRecipient, MailSettings, MailView } from '../shared/mail';
+import type { AlarmRequest, AlarmSettings, AlarmsView } from '../shared/alarms';
 import type { MemoryView, MemoryEdit } from '../shared/memory';
 import type { PersonalityView } from '../shared/personality';
 import type { PendingSatelliteView, SatelliteView } from '../shared/satellites';
 import type { ScreensaverImage, ScreensaverSettings, ScreensaverView } from '../shared/screensaver';
+import type { CoreUpdateView, ModuleStoreView } from '../shared/module-store';
 
 export type Role = 'admin' | 'kiosk';
 
@@ -118,6 +124,12 @@ const post = <T>(path: string, body: unknown, options: RequestOptions = {}) =>
 const slow = { timeoutMs: SLOW_REQUEST_TIMEOUT_MS };
 
 export const api = {
+  voiceUsage: () => request<VoiceUsageView>('/api/admin/voice-usage'),
+  setVoicePrice: (perMinute: number | null, currency: '$' | '€') =>
+    request<VoiceUsageView>('/api/admin/voice-usage/price', {
+      method: 'PATCH',
+      body: JSON.stringify({ perMinute, currency }),
+    }),
   agent: (profileId: string) =>
     request<AgentAdminView>('/api/admin/agents/' + encodeURIComponent(profileId)),
   saveAgent: (profileId: string, input: AgentConnectionInput) =>
@@ -181,6 +193,7 @@ export const api = {
   homeAssistantAccess: (input: {
     enabled?: boolean;
     knownPeopleOnly?: boolean;
+    climateControl?: boolean;
     revision: number;
   }) =>
     request<HomeAssistantView>('/api/admin/home-assistant/access', {
@@ -272,6 +285,18 @@ export const api = {
     request<LocalAIView>('/api/admin/local-ai', { method: 'PUT', body: JSON.stringify(settings) }),
   testLocalAI: (settings: LocalAISettings) =>
     post<LocalAITestResult[]>('/api/admin/local-ai/test', { settings }, { timeoutMs: 180_000 }),
+  delegationModel: (model: string) =>
+    request<StateEvent>('/api/admin/delegation-model', {
+      method: 'PATCH',
+      body: JSON.stringify({ model }),
+    }),
+  liveEndpoint: () => request<LiveEndpointView>('/api/admin/live-endpoint'),
+  saveLiveEndpoint: (baseUrl: string) =>
+    request<LiveEndpointView>('/api/admin/live-endpoint', {
+      method: 'PATCH',
+      body: JSON.stringify({ baseUrl }),
+    }),
+  liveModels: () => post<LiveEndpointView>('/api/admin/live-endpoint/models', {}, slow),
   voiceProvider: (provider: string) =>
     request<StateEvent>('/api/admin/voice-provider', {
       method: 'PATCH',
@@ -287,7 +312,16 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ scale }),
     }),
-  screensaverImages: () => request<{ images: ScreensaverImage[] }>('/api/screensaver'),
+  googlePhotos: () => request<GooglePhotosView>('/api/admin/screensaver/google-photos'),
+  saveGooglePhotos: (settings: GooglePhotosSettings) =>
+    request<GooglePhotosView>('/api/admin/screensaver/google-photos', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+  refreshGooglePhotos: () =>
+    post<GooglePhotosView>('/api/admin/screensaver/google-photos/refresh', {}),
+  screensaverImages: () =>
+    request<{ images: ScreensaverImage[]; fallback?: ScreensaverImage[] }>('/api/screensaver'),
   screensaver: () => request<ScreensaverView>('/api/admin/screensaver'),
   screensaverSettings: (settings: ScreensaverSettings) =>
     request<StateEvent>('/api/admin/screensaver', {
@@ -301,10 +335,6 @@ export const api = {
       // Le fichier brut : son type et son nom remplacent l’en-tête JSON par défaut.
       headers: { 'Content-Type': file.type, 'X-File-Name': encodeURIComponent(file.name) },
       timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
-    }),
-  removeScreensaverImage: (id: string) =>
-    request<ScreensaverView>('/api/admin/screensaver/images/' + encodeURIComponent(id), {
-      method: 'DELETE',
     }),
   removeScreensaverImages: (ids: string[]) =>
     post<ScreensaverView>('/api/admin/screensaver/images/remove', { ids }),
@@ -334,6 +364,11 @@ export const api = {
     request<StateEvent>('/api/admin/silence-close', {
       method: 'PATCH',
       body: JSON.stringify(settings),
+    }),
+  replyClose: (enabled: boolean) =>
+    request<StateEvent>('/api/admin/reply-close', {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
     }),
   visionMode: (mode: VisionMode) =>
     request<{ ok: boolean }>('/api/admin/vision', {
@@ -366,7 +401,6 @@ export const api = {
     }),
   installImageGeneration: () =>
     post<ImageGenerationStatus>('/api/admin/image-generation/install', {}),
-  profiles: () => request<Profile[]>('/api/admin/profiles'),
   addProfile: (name: string, memoryEnabled = true) =>
     post<Profile>('/api/admin/profiles', { name, memoryEnabled }),
   renameProfile: (id: string, name: string) =>
@@ -381,6 +415,14 @@ export const api = {
   enrollFace: (id: string, mode: EnrollmentMode) =>
     post<{ ok: boolean }>(`/api/admin/profiles/${encodeURIComponent(id)}/enroll`, { mode }),
   cancelEnrollment: () => request<{ ok: boolean }>('/api/admin/enrollment', { method: 'DELETE' }),
+  customProvider: () => request<CustomProviderView>('/api/admin/custom-provider'),
+  saveCustomProvider: (settings: CustomProviderSettings) =>
+    request<CustomProviderView>('/api/admin/custom-provider', {
+      method: 'PATCH',
+      body: JSON.stringify(settings),
+    }),
+  discoverCustomProviderModels: () =>
+    post<CustomProviderView>('/api/admin/custom-provider/models', {}),
   secrets: () => request<{ secrets: SecretView[] }>('/api/admin/secrets'),
   saveSecret: (env: string, value: string) =>
     request<{ secrets: SecretView[] }>(`/api/admin/secrets/${encodeURIComponent(env)}`, {
@@ -391,6 +433,19 @@ export const api = {
     request<{ secrets: SecretView[] }>(`/api/admin/secrets/${encodeURIComponent(env)}`, {
       method: 'DELETE',
     }),
+  alarms: () => request<AlarmsView>('/api/admin/alarms'),
+  saveAlarmSettings: (settings: Partial<AlarmSettings>) =>
+    request<AlarmsView>('/api/admin/alarms/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+  createAlarm: (input: Omit<AlarmRequest, 'target'>) =>
+    post<AlarmsView>('/api/admin/alarms', input),
+  stopAlarm: (id: string) =>
+    post<AlarmsView>(`/api/admin/alarms/${encodeURIComponent(id)}/stop`, {}),
+  stopPlayer: () => post<{ ok: boolean }>('/api/admin/player/stop', {}),
+  deleteAlarm: (id: string) =>
+    request<AlarmsView>(`/api/admin/alarms/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   mail: () => request<MailView>('/api/admin/mail'),
   saveMailSettings: (settings: Partial<MailSettings>) =>
     request<MailView>('/api/admin/mail/settings', {
@@ -428,18 +483,18 @@ export const api = {
     request<{ satellites: SatelliteView[]; pending?: PendingSatelliteView[] }>(
       '/api/admin/satellites',
     ),
-  acceptSatellite: (device: string, name: string) =>
+  acceptSatellite: (requestId: string, name: string) =>
     post<{ satellite: SatelliteView }>(
-      '/api/admin/satellites/pending/' + encodeURIComponent(device) + '/accept',
+      '/api/admin/satellites/pending/' + encodeURIComponent(requestId) + '/accept',
       { name },
     ),
-  identifySatellite: (device: string) =>
+  identifySatellite: (requestId: string) =>
     post<{ ok: boolean }>(
-      '/api/admin/satellites/pending/' + encodeURIComponent(device) + '/identify',
+      '/api/admin/satellites/pending/' + encodeURIComponent(requestId) + '/identify',
       {},
     ),
-  rejectSatellite: (device: string) =>
-    request<{ ok: boolean }>('/api/admin/satellites/pending/' + encodeURIComponent(device), {
+  rejectSatellite: (requestId: string) =>
+    request<{ ok: boolean }>('/api/admin/satellites/pending/' + encodeURIComponent(requestId), {
       method: 'DELETE',
     }),
   createSatellite: (name: string) =>
@@ -464,6 +519,40 @@ export const api = {
     request<{ ok: boolean }>(`/api/admin/profiles/${encodeURIComponent(id)}/face`, {
       method: 'DELETE',
     }),
+  moduleStore: () => request<ModuleStoreView>('/api/admin/module-store'),
+  /** Le dépôt est lu et téléchargé avant d’être gardé : quelques secondes. */
+  addModuleRepository: (url: string, branch: string | null) =>
+    post<ModuleStoreView>('/api/admin/module-store/repositories', { url, branch }, slow),
+  removeModuleRepository: (id: string) =>
+    request<ModuleStoreView>('/api/admin/module-store/repositories/' + encodeURIComponent(id), {
+      method: 'DELETE',
+    }),
+  checkModuleRepository: (id: string) =>
+    post<ModuleStoreView>(
+      '/api/admin/module-store/repositories/' + encodeURIComponent(id) + '/check',
+      {},
+      slow,
+    ),
+  checkModuleRepositories: () =>
+    post<ModuleStoreView>('/api/admin/module-store/check', {}, { timeoutMs: 120_000 }),
+  updateModuleRepository: (id: string) =>
+    post<ModuleStoreView>(
+      '/api/admin/module-store/repositories/' + encodeURIComponent(id) + '/update',
+      {},
+    ),
+  installModule: (repository: string, module: string) =>
+    post<ModuleStoreView>('/api/admin/module-store/install', { repository, module }),
+  uninstallModule: (id: string, deleteSources = false) =>
+    post<ModuleStoreView>(
+      '/api/admin/module-store/modules/' + encodeURIComponent(id) + '/uninstall',
+      { deleteSources },
+    ),
+  coreUpdate: () => request<CoreUpdateView>('/api/admin/core-update'),
+  /** `git fetch` vers le dépôt de Cornelius : jusqu’à une minute et demie. */
+  checkCoreUpdate: () =>
+    post<CoreUpdateView>('/api/admin/core-update/check', {}, { timeoutMs: 100_000 }),
+  applyCoreUpdate: (commit: string) =>
+    post<CoreUpdateView>('/api/admin/core-update/apply', { commit }, { timeoutMs: 100_000 }),
   addons: () => request<AddonCatalog>('/api/admin/addons'),
   createAddonInstance: (input: AddonInstanceInput) =>
     post<AddonInstanceView>('/api/admin/addons/instances', input),

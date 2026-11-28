@@ -169,6 +169,30 @@ test('réseau local : un appareil de la maison ouvre Cornelius, une adresse publ
   assert.equal(rebinding.statusCode, 403);
 });
 
+test('réseau local : un chemin encodé ne contourne ni l’appairage ni la réserve de la machine', async (t) => {
+  const app = await fixture(t);
+  const host = '192.168.1.20:3443';
+  const remote = { remoteAddress: '192.168.1.30', headers: { host } };
+  // Sans session ni appareil autorisé, l’état du miroir est refusé.
+  assert.equal((await app.inject({ url: '/api/state', ...remote })).statusCode, 401);
+  // Le routeur décode les %xx : « /%61pi/state » est la même route, et reste refusée.
+  for (const url of ['/%61pi/state', '/%41pi/state', '/api/%73tate', '/%65vents?role=kiosk']) {
+    const response = await app.inject({ url, ...remote });
+    assert.notEqual(response.statusCode, 200, url);
+    assert.doesNotMatch(response.body, /"profiles"/u, url);
+  }
+  assert.equal((await app.inject({ url: '/%61pi/state', ...remote })).statusCode, 401);
+  for (const url of ['/%70erception', '/image-%67eneration'])
+    assert.equal((await app.inject({ url, ...remote })).statusCode, 403, url);
+  // Un encodage invalide est refusé avant tout contrôle.
+  assert.equal((await app.inject({ url: '/%zz', ...remote })).statusCode, 400);
+  // Sur la machine, rien ne change.
+  assert.equal(
+    (await app.inject({ url: '/api/state', headers: { host: 'localhost' } })).statusCode,
+    200,
+  );
+});
+
 test('réseau local fermé : seule la machine elle-même est servie', async (t) => {
   const app = await fixture(t, { lan: false });
   const lan = await app.inject({
@@ -297,4 +321,54 @@ test('réseau local : le miroir d’un autre appareil demande une autorisation, 
     headers: { ...remote.headers, cookie: kioskCookie },
   });
   assert.equal(after.statusCode, 401);
+});
+
+test('boucle locale partagée : sans confiance, 127.0.0.1 s’autorise comme un appareil du réseau', async (t) => {
+  const app = await fixture(t, { trustLoopback: false });
+  const local = { headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' } };
+  assert.equal((await app.inject({ url: '/api/health', ...local })).statusCode, 200);
+  const auth = await app.inject({ url: '/api/auth?role=kiosk', ...local });
+  assert.equal(auth.json().role, null);
+  const kiosk = auth.cookies.find((cookie) => cookie.name === 'cornelius_kiosk')!;
+  const kioskCookie = `${kiosk.name}=${kiosk.value}`;
+  const refused = await app.inject({
+    url: '/api/state',
+    headers: { ...local.headers, cookie: kioskCookie },
+  });
+  assert.equal(refused.statusCode, 401);
+  // La perception et le générateur d’images restent servis sur la boucle locale, avec leur jeton.
+  for (const [url, token] of [
+    ['/perception', 'p'.repeat(40)],
+    ['/image-generation', 'i'.repeat(40)],
+  ] as const) {
+    const response = await app.inject({
+      url,
+      headers: { ...local.headers, authorization: 'Bearer ' + token },
+    });
+    assert.notEqual(response.statusCode, 401, url);
+    assert.notEqual(response.statusCode, 403, url);
+  }
+  const login = await app.inject({
+    method: 'POST',
+    url: '/api/login',
+    headers: { ...local.headers, cookie: kioskCookie },
+    payload: { password: 'mot-de-passe-reseau' },
+  });
+  assert.equal(login.statusCode, 200);
+  const paired = await app.inject({
+    url: '/api/state',
+    headers: { ...local.headers, cookie: kioskCookie },
+  });
+  assert.equal(paired.statusCode, 200);
+});
+
+test('boucle locale partagée : le mot de passe par défaut y est refusé', async (t) => {
+  const app = await fixture(t, { adminPassword: 'cornelius', trustLoopback: false });
+  const login = await app.inject({
+    method: 'POST',
+    url: '/api/login',
+    headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+    payload: { password: 'cornelius' },
+  });
+  assert.equal(login.statusCode, 403);
 });

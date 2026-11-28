@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { setImmediate } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
 import type { WebSocket } from 'ws';
+import type { PendingSatelliteView } from '../shared/satellites.js';
 import { createApp } from '../server/app.js';
 import { openDatabase, ProfileRepository } from '../server/storage.js';
 import { SatelliteStore } from '../server/satellites-store.js';
@@ -14,7 +15,7 @@ const origin = 'http://localhost';
 const password = 'mot-de-passe-test-1234';
 const perceptionToken = 'p'.repeat(40);
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, options: { now?: () => number } = {}) {
   const imageRoot = mkdtempSync(join(tmpdir(), 'cornelius-satellites-images-'));
   const services = await createApp(
     {
@@ -26,7 +27,7 @@ async function fixture(t: TestContext) {
       origins: [origin],
       secureCookies: false,
     },
-    { timers: false, imageGenerationRoot: imageRoot },
+    { timers: false, imageGenerationRoot: imageRoot, now: options.now },
   );
   await services.app.ready();
   const sockets: WebSocket[] = [];
@@ -87,6 +88,78 @@ async function fixture(t: TestContext) {
   return { ...services, admin, satellite, perception };
 }
 
+test('flotte mixte : capacités isolées par satellite et réinitialisées à la reconnexion', async (t) => {
+  const f = await fixture(t);
+  const headers = { cookie: await f.admin(), origin };
+  const devices: {
+    token: string;
+    satellite: { id: string };
+    connection: Awaited<ReturnType<typeof f.satellite>>;
+  }[] = [];
+  for (const name of ['Ancien', 'Nouveau']) {
+    const issued = (
+      await f.app.inject({
+        method: 'POST',
+        url: '/api/admin/satellites',
+        headers,
+        payload: { name },
+      })
+    ).json();
+    const bindings = Object.fromEntries(
+      ['up', 'down', 'left', 'right', 'forward', 'backward', 'wave'].map((g) => [
+        g,
+        g === 'up' ? 'volume_up' : 'none',
+      ]),
+    );
+    assert.equal(
+      (
+        await f.app.inject({
+          method: 'PUT',
+          url: `/api/admin/satellites/${issued.satellite.id}/gestures`,
+          headers,
+          payload: { enabled: true, bindings },
+        })
+      ).statusCode,
+      200,
+    );
+    const connection = await f.satellite(issued.token);
+    connection.socket.send(
+      JSON.stringify({
+        type: 'hello',
+        protocol: 1,
+        firmware: 'compatibility-test',
+        ...(name === 'Nouveau' ? { features: ['gestures', 'mic_toggle'] } : {}),
+      }),
+    );
+    await connection.next((m) => m.type === 'welcome');
+    devices.push({ ...issued, connection });
+  }
+  for (const d of devices)
+    d.connection.socket.send(JSON.stringify({ type: 'gesture', gesture: 'up' }));
+  await devices[1]!.connection.next((m) => m.type === 'settings' && m.volume === 80);
+  const list = (await f.app.inject({ url: '/api/admin/satellites', headers })).json().satellites;
+  assert.equal(list.find((s: { id: string }) => s.id === devices[0]!.satellite.id).volume, 70);
+  assert.equal(list.find((s: { id: string }) => s.id === devices[1]!.satellite.id).volume, 80);
+  assert.equal(list.filter((s: { online: boolean }) => s.online).length, 2);
+  const modern = devices[1]!;
+  const reconnected = await f.satellite(modern.token);
+  reconnected.socket.send(
+    JSON.stringify({ type: 'hello', protocol: 1, firmware: 'legacy-after-rollback' }),
+  );
+  await reconnected.next((m) => m.type === 'welcome');
+  await new Promise((resolve) => setTimeout(resolve, 720));
+  reconnected.socket.send(JSON.stringify({ type: 'gesture', gesture: 'up' }));
+  reconnected.socket.send(JSON.stringify({ type: 'mic', muted: true }));
+  await setImmediate();
+  await setImmediate();
+  const status = (
+    await f.app.inject({ url: `/api/admin/satellites/${modern.satellite.id}/gestures`, headers })
+  ).json();
+  assert.equal(status.supported, false);
+  const after = (await f.app.inject({ url: '/api/admin/satellites', headers })).json().satellites;
+  assert.equal(after.find((s: { id: string }) => s.id === modern.satellite.id).volume, 80);
+});
+
 test('registre : jeton montré une fois, empreinte seule gardée, révocation', () => {
   const db = openDatabase(':memory:');
   const profiles = new ProfileRepository(db);
@@ -101,9 +174,16 @@ test('registre : jeton montré une fois, empreinte seule gardée, révocation', 
     ledBrightness: 6,
     nightLight: false,
     attentive: false,
+    silenceCloseMs: null,
     createdAt: 1000,
     lastSeenAt: null,
   });
+  // Fin de parole propre : gardée à part, retirée par null, effacée avec le satellite.
+  assert.equal(store.update(satellite.id, { silenceCloseMs: 5000 })?.silenceCloseMs, 5000);
+  assert.equal(store.authenticate(token)?.silenceCloseMs, 5000);
+  assert.equal(store.list()[0]?.silenceCloseMs, 5000);
+  assert.equal(store.update(satellite.id, { nightLight: false })?.silenceCloseMs, 5000);
+  assert.equal(store.update(satellite.id, { silenceCloseMs: null })?.silenceCloseMs, null);
   // Réglages de l’administration : enregistrés, et les autres champs restent intacts.
   const tuned = store.update(satellite.id, {
     ledColor: '#2f7bff',
@@ -236,6 +316,7 @@ test('veille : le son suit « listen », la détection revient au satellite', as
     id: satellite.id,
     name: 'Bureau',
     volume: 70,
+    features: ['session_end'],
   });
   assert.deepEqual(await device.next((message) => message.type === 'settings'), {
     type: 'settings',
@@ -280,6 +361,57 @@ test('veille : le son suit « listen », la détection revient au satellite', as
   await worker.next((message) => message.type === 'wake_end');
 });
 
+test('bouton pendant la conversation : seule la conversation de ce satellite se ferme', async (t) => {
+  const f = await fixture(t);
+  const cookie = await f.admin();
+  const create = async (name: string) =>
+    (
+      await f.app.inject({
+        method: 'POST',
+        url: '/api/admin/satellites',
+        headers: { cookie, origin },
+        payload: { name },
+      })
+    ).json();
+  const bureau = await create('Bureau');
+  const salon = await create('Salon');
+  const worker = await f.perception();
+  worker.socket.send(JSON.stringify({ type: 'wake_status', ready: true, detail: null }));
+  await setImmediate();
+  const device = await f.satellite(bureau.token);
+  device.socket.send(JSON.stringify({ type: 'hello', protocol: 1, firmware: '0.4.0' }));
+  const other = await f.satellite(salon.token);
+  other.socket.send(JSON.stringify({ type: 'hello', protocol: 1, firmware: '0.4.0' }));
+  await device.next((message) => message.type === 'welcome');
+  await other.next((message) => message.type === 'welcome');
+  f.controller.setWakeWordEnabled(true);
+  await device.next((message) => message.type === 'listen' && message.enabled);
+  // Flux de veille démarrés dans l’ordre des connexions : le bureau d’abord.
+  await worker.next(
+    () => worker.received.filter((message: any) => message?.type === 'wake_start').length === 2,
+  );
+  const start = worker.received.find((message: any) => message?.type === 'wake_start') as {
+    streamId: string;
+  };
+  worker.socket.send(
+    JSON.stringify({ type: 'wake_detected', streamId: start.streamId, score: 0.9 }),
+  );
+  await device.next((message) => message.type === 'wake');
+  assert.equal(f.controller.sessionState().satellite?.id, bureau.satellite.id);
+  assert.notEqual(f.controller.sessionState().phase, 'idle');
+  // Le bouton d’un autre satellite ne ferme pas la conversation du bureau.
+  other.socket.send(JSON.stringify({ type: 'session', action: 'end' }));
+  await setImmediate();
+  assert.notEqual(f.controller.sessionState().phase, 'idle');
+  assert.notEqual(
+    f.controller.sessionState().reason,
+    'Fin de conversation au bouton du satellite.',
+  );
+  device.socket.send(JSON.stringify({ type: 'session', action: 'end' }));
+  await setImmediate();
+  assert.equal(f.controller.sessionState().reason, 'Fin de conversation au bouton du satellite.');
+});
+
 test('réglages depuis l’administration : validés, envoyés au satellite connecté', async (t) => {
   const f = await fixture(t);
   const cookie = await f.admin();
@@ -299,6 +431,9 @@ test('réglages depuis l’administration : validés, envoyés au satellite conn
     { ledBrightness: 11 },
     { nightLight: 'oui' },
     { attentive: 1 },
+    { silenceCloseMs: 1000 },
+    { silenceCloseMs: 400_000 },
+    { silenceCloseMs: '5000' },
   ])
     assert.equal(
       (await f.app.inject({ method: 'PATCH', url, headers, payload })).statusCode,
@@ -328,7 +463,7 @@ test('réglages depuis l’administration : validés, envoyés au satellite conn
   );
 });
 
-test('association : un satellite neuf attend, clignote, puis reçoit son jeton', async (t) => {
+test('association : une reconnexion exige une nouvelle validation de la demande', async (t) => {
   const f = await fixture(t);
   const cookie = await f.admin();
   const headers = { cookie, origin };
@@ -339,30 +474,77 @@ test('association : un satellite neuf attend, clignote, puis reçoit son jeton',
     socket.on('message', (data) => received.push(JSON.parse(String(data))));
     return { socket, received };
   };
+  const deviceName = 'cornelius-satellite-b0c6b4';
+  const pairRequest = JSON.stringify({
+    type: 'pair',
+    protocol: 1,
+    device: deviceName,
+    firmware: '0.2.0',
+  });
+  const pending = async () =>
+    (await f.app.inject({ url: '/api/admin/satellites', headers })).json<{
+      pending: PendingSatelliteView[];
+      satellites: unknown[];
+    }>();
   const invalid = await pair();
   invalid.socket.send(JSON.stringify({ type: 'pair', protocol: 1, device: 'Mauvais Nom!' }));
   assert.equal((await once(invalid.socket, 'close'))[0], 1008);
   const fresh = await pair();
-  fresh.socket.send(
-    JSON.stringify({
-      type: 'pair',
-      protocol: 1,
-      device: 'cornelius-satellite-b0c6b4',
-      firmware: '0.2.0',
-    }),
-  );
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  const waiting = once(fresh.socket, 'message');
+  fresh.socket.send(pairRequest);
+  await waiting;
   assert.deepEqual([...fresh.received], [{ type: 'waiting' }]);
-  const listed = (await f.app.inject({ url: '/api/admin/satellites', headers })).json();
+  const original = (await pending()).pending;
   assert.deepEqual(
-    listed.pending.map((entry: { device: string }) => entry.device),
-    ['cornelius-satellite-b0c6b4'],
+    original.map((entry) => entry.device),
+    [deviceName],
   );
-  const base = '/api/admin/satellites/pending/cornelius-satellite-b0c6b4';
+  const root = '/api/admin/satellites/pending/';
+  const previous = root + original[0]!.requestId;
+  const identified = once(fresh.socket, 'message');
+  assert.equal(
+    (await f.app.inject({ method: 'POST', url: previous + '/identify', headers })).statusCode,
+    200,
+  );
+  await identified;
+  assert.equal(fresh.received[1]?.type, 'identify');
+
+  const replacement = await pair();
+  const reconnected = once(replacement.socket, 'message');
+  replacement.socket.send(pairRequest);
+  await reconnected;
+  const refreshed = (await pending()).pending;
+  assert.deepEqual(
+    refreshed.map((entry) => entry.device),
+    [deviceName],
+  );
+  assert.notEqual(refreshed[0]!.requestId, original[0]!.requestId);
+  const base = root + refreshed[0]!.requestId;
+
+  for (const [method, url] of [
+    ['POST', previous + '/identify'],
+    ['POST', previous + '/accept'],
+    ['DELETE', previous],
+    ['POST', root + deviceName + '/accept'],
+  ] as const) {
+    const stale = await f.app.inject({
+      method,
+      url,
+      headers,
+      payload: url.endsWith('/accept') ? { name: 'Chambre' } : undefined,
+    });
+    assert.equal(stale.statusCode, 404, stale.body);
+  }
+  assert.deepEqual(await pending(), { satellites: [], pending: refreshed });
+  assert.deepEqual([...replacement.received], [{ type: 'waiting' }]);
+
+  const identifiedAgain = once(replacement.socket, 'message');
   assert.equal(
     (await f.app.inject({ method: 'POST', url: base + '/identify', headers })).statusCode,
     200,
   );
+  await identifiedAgain;
+  assert.equal(replacement.received[1]?.type, 'identify');
   assert.equal(
     (
       await f.app.inject({
@@ -374,6 +556,7 @@ test('association : un satellite neuf attend, clignote, puis reçoit son jeton',
     ).statusCode,
     401,
   );
+  const credentials = once(replacement.socket, 'message');
   const accepted = await f.app.inject({
     method: 'POST',
     url: base + '/accept',
@@ -381,9 +564,8 @@ test('association : un satellite neuf attend, clignote, puis reçoit son jeton',
     payload: { name: ' Chambre ' },
   });
   assert.equal(accepted.statusCode, 200, accepted.body);
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(fresh.received[1]?.type, 'identify');
-  const paired = fresh.received[2]!;
+  await credentials;
+  const paired = replacement.received[2]!;
   assert.deepEqual([paired.type, paired.name], ['paired', 'Chambre']);
   // Le jeton reçu ouvre bien la connexion des satellites ; plus rien n’attend.
   const device = await f.satellite(paired.token);
@@ -404,4 +586,359 @@ test('association : un satellite neuf attend, clignote, puis reçoit son jeton',
     ).statusCode,
     404,
   );
+});
+
+test('alarmes : un satellite qui sait sonner sonne chez lui, son bouton l’arrête', async (t) => {
+  let clock = Date.parse('2026-11-02T08:00:00Z');
+  const f = await fixture(t, { now: () => clock });
+  const cookie = await f.admin();
+  const create = async (name: string) =>
+    (
+      await f.app.inject({
+        method: 'POST',
+        url: '/api/admin/satellites',
+        headers: { cookie, origin },
+        payload: { name },
+      })
+    ).json();
+  const kitchen = await create('Cuisine');
+  const old = await create('Garage');
+  const timer = (target: string) =>
+    f.alarms.create({
+      kind: 'timer',
+      profileId: null,
+      label: 'minuteur',
+      time: null,
+      date: null,
+      days: 0,
+      durationMs: 5_000,
+      inMinutes: null,
+      target,
+    });
+  const ring = () => {
+    clock += 5_000;
+    f.alarms.tick();
+  };
+  const device = await f.satellite(kitchen.token);
+  device.socket.send(
+    JSON.stringify({ type: 'hello', protocol: 1, firmware: '0.4.0', features: ['ring'] }),
+  );
+  await device.next((message) => message.type === 'welcome');
+  // Ancien firmware, sans « ring » : son minuteur sonne sur le miroir.
+  const garage = await f.satellite(old.token);
+  garage.socket.send(JSON.stringify({ type: 'hello', protocol: 1, firmware: '0.3.0' }));
+  await garage.next((message) => message.type === 'welcome');
+  const here = timer(kitchen.satellite.id);
+  const there = timer(old.satellite.id);
+  ring();
+  const first = await device.next((message) => message.type === 'ring');
+  assert.deepEqual(first, { type: 'ring', state: 'start', sound: 'bips', soft: false });
+  assert.deepEqual(
+    f.controller.snapshot().state.alarms!.ringing.map((alarm) => alarm.id),
+    [there.id],
+  );
+  assert.equal(
+    garage.received.some((message: any) => message?.type === 'ring'),
+    false,
+  );
+
+  // Le bouton du satellite arrête ce qui sonne chez lui, pas ailleurs.
+  device.socket.send(JSON.stringify({ type: 'ring', action: 'stop' }));
+  await device.next((message) => message.type === 'ring' && message.state === 'stop');
+  assert.equal(f.alarms.get(here.id)!.state, 'done');
+  assert.equal(f.alarms.get(there.id)!.state, 'ringing');
+
+  // Le satellite part pendant qu’un minuteur y sonne : le miroir prend le relais.
+  const again = timer(kitchen.satellite.id);
+  ring();
+  await device.next(
+    (message) => message.type === 'ring' && message.state === 'start' && message !== first,
+  );
+  assert.equal(
+    f.controller.snapshot().state.alarms!.ringing.some((alarm) => alarm.id === again.id),
+    false,
+  );
+  device.socket.terminate();
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (f.controller.snapshot().state.alarms!.ringing.some((alarm) => alarm.id === again.id)) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(f.controller.snapshot().state.alarms!.ringing.some((alarm) => alarm.id === again.id));
+});
+
+test('satellite sans PAJ : ancien hello accepté, audio disponible, gestes ignorés même configurés', async (t) => {
+  const f = await fixture(t);
+  const cookie = await f.admin();
+  const headers = { cookie, origin };
+  const { token, satellite } = (
+    await f.app.inject({
+      method: 'POST',
+      url: '/api/admin/satellites',
+      headers,
+      payload: { name: 'Sans capteur' },
+    })
+  ).json();
+  const gestures = {
+    enabled: true,
+    bindings: Object.fromEntries(
+      [
+        'up',
+        'down',
+        'left',
+        'right',
+        'forward',
+        'backward',
+        'clockwise',
+        'counterclockwise',
+        'wave',
+      ].map((g) => [g, g === 'up' ? 'volume_up' : 'none']),
+    ),
+  };
+  assert.equal(
+    (
+      await f.app.inject({
+        method: 'PUT',
+        url: `/api/admin/satellites/${satellite.id}/gestures`,
+        headers,
+        payload: gestures,
+      })
+    ).statusCode,
+    200,
+  );
+  const connection = await f.satellite(token);
+  // Legacy firmware does not send the optional capability at all.
+  connection.socket.send(
+    JSON.stringify({ type: 'hello', protocol: 1, firmware: '0.3.0-fozzy-vm2' }),
+  );
+  await connection.next((m) => m.type === 'welcome');
+  await connection.next((m) => m.type === 'settings');
+  connection.socket.send(JSON.stringify({ type: 'gesture', gesture: 'up' }));
+  connection.socket.send(JSON.stringify({ type: 'mic', muted: false }));
+  await setImmediate();
+  await setImmediate();
+  const view = (await f.app.inject({ url: '/api/admin/satellites', headers }))
+    .json()
+    .satellites.find((s: { id: string }) => s.id === satellite.id);
+  const config = (
+    await f.app.inject({ url: `/api/admin/satellites/${satellite.id}/gestures`, headers })
+  ).json();
+  assert.equal(view.online, true);
+  assert.equal(view.volume, 70);
+  assert.equal(config.supported, false);
+  assert.equal(config.last, null);
+});
+
+test('geste micro : le serveur demande uniquement la coupure', async (t) => {
+  const f = await fixture(t);
+  const cookie = await f.admin();
+  const headers = { cookie, origin };
+  const { token, satellite } = (
+    await f.app.inject({
+      method: 'POST',
+      url: '/api/admin/satellites',
+      headers,
+      payload: { name: 'Micro gestuel' },
+    })
+  ).json();
+  const bindings = Object.fromEntries(
+    [
+      'up',
+      'down',
+      'left',
+      'right',
+      'forward',
+      'backward',
+      'clockwise',
+      'counterclockwise',
+      'wave',
+    ].map((g) => [g, g === 'wave' ? 'mic_toggle' : 'none']),
+  );
+  assert.equal(
+    (
+      await f.app.inject({
+        method: 'PUT',
+        url: `/api/admin/satellites/${satellite.id}/gestures`,
+        headers,
+        payload: { enabled: true, bindings },
+      })
+    ).statusCode,
+    200,
+  );
+  const c = await f.satellite(token);
+  c.socket.send(
+    JSON.stringify({
+      type: 'hello',
+      protocol: 1,
+      firmware: '0.3.0-fozzy-gestures2',
+      features: ['gestures', 'mic_toggle'],
+    }),
+  );
+  await c.next((m) => m.type === 'welcome');
+  c.socket.send(JSON.stringify({ type: 'gesture', gesture: 'wave' }));
+  await c.next((m) => m.type === 'mute' && m.muted === true);
+  c.socket.send(JSON.stringify({ type: 'mic', muted: true }));
+  await new Promise((resolve) => setTimeout(resolve, 750));
+  c.socket.send(JSON.stringify({ type: 'gesture', gesture: 'wave' }));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(
+    c.received.some((m: any) => m.type === 'mute' && m.muted === false),
+    false,
+  );
+});
+
+test('geste micro : ancien firmware sans capacité de bascule conserve son état', async (t) => {
+  const f = await fixture(t);
+  const cookie = await f.admin();
+  const headers = { cookie, origin };
+  const { token, satellite } = (
+    await f.app.inject({
+      method: 'POST',
+      url: '/api/admin/satellites',
+      headers,
+      payload: { name: 'Ancien micro' },
+    })
+  ).json();
+  const bindings = Object.fromEntries(
+    [
+      'up',
+      'down',
+      'left',
+      'right',
+      'forward',
+      'backward',
+      'clockwise',
+      'counterclockwise',
+      'wave',
+    ].map((g) => [g, g === 'wave' ? 'mic_toggle' : 'none']),
+  );
+  await f.app.inject({
+    method: 'PUT',
+    url: `/api/admin/satellites/${satellite.id}/gestures`,
+    headers,
+    payload: { enabled: true, bindings },
+  });
+  const c = await f.satellite(token);
+  c.socket.send(
+    JSON.stringify({
+      type: 'hello',
+      protocol: 1,
+      firmware: '0.3.0-fozzy-gestures1',
+      features: ['gestures'],
+    }),
+  );
+  await c.next((m) => m.type === 'welcome');
+  c.socket.send(JSON.stringify({ type: 'mic', muted: true }));
+  c.socket.send(JSON.stringify({ type: 'gesture', gesture: 'wave' }));
+  for (let i = 0; i < 10; i++) {
+    await setImmediate();
+    const value = (
+      await f.app.inject({ url: `/api/admin/satellites/${satellite.id}/gestures`, headers })
+    ).json();
+    if (value.last) {
+      assert.match(value.last.result, /mise à jour du firmware/u);
+      assert.equal(
+        c.received.some((m: any) => m.type === 'mute'),
+        false,
+      );
+      return;
+    }
+  }
+  assert.fail('Résultat de compatibilité absent');
+});
+
+test('volume gestuel à la limite : aucun réglage supplémentaire', async (t) => {
+  const f = await fixture(t);
+  const cookie = await f.admin();
+  const headers = { cookie, origin };
+  const { token, satellite } = (
+    await f.app.inject({
+      method: 'POST',
+      url: '/api/admin/satellites',
+      headers,
+      payload: { name: 'Volume maximum' },
+    })
+  ).json();
+  await f.app.inject({
+    method: 'PATCH',
+    url: `/api/admin/satellites/${satellite.id}`,
+    headers,
+    payload: { volume: 100 },
+  });
+  const bindings = Object.fromEntries(
+    [
+      'up',
+      'down',
+      'left',
+      'right',
+      'forward',
+      'backward',
+      'clockwise',
+      'counterclockwise',
+      'wave',
+    ].map((g) => [g, g === 'up' ? 'volume_up' : 'none']),
+  );
+  await f.app.inject({
+    method: 'PUT',
+    url: `/api/admin/satellites/${satellite.id}/gestures`,
+    headers,
+    payload: { enabled: true, bindings },
+  });
+  const c = await f.satellite(token);
+  c.socket.send(
+    JSON.stringify({
+      type: 'hello',
+      protocol: 1,
+      firmware: '0.3.0-fozzy-gestures5',
+      features: ['gestures'],
+    }),
+  );
+  await c.next((m) => m.type === 'welcome');
+  c.socket.send(JSON.stringify({ type: 'gesture', gesture: 'up' }));
+  await c.next((m) => m.type === 'settings' && m.volume === 100);
+  await setImmediate();
+  await setImmediate();
+  assert.equal(c.received.filter((m: any) => m.type === 'settings').length, 1);
+  assert.equal(
+    c.received.some((m: any) => m.type === 'volume'),
+    false,
+  );
+});
+
+test('satellite avec PAJ : événement reçu et affiché en capture seule par défaut', async (t) => {
+  const f = await fixture(t);
+  const cookie = await f.admin();
+  const headers = { cookie, origin };
+  const { token, satellite } = (
+    await f.app.inject({
+      method: 'POST',
+      url: '/api/admin/satellites',
+      headers,
+      payload: { name: 'Avec capteur' },
+    })
+  ).json();
+  const c = await f.satellite(token);
+  c.socket.send(
+    JSON.stringify({
+      type: 'hello',
+      protocol: 1,
+      firmware: '0.3.0-fozzy-gestures1',
+      features: ['gestures'],
+    }),
+  );
+  await c.next((m) => m.type === 'welcome');
+  c.socket.send(JSON.stringify({ type: 'gesture', gesture: 'up' }));
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await setImmediate();
+    const view = (
+      await f.app.inject({ url: `/api/admin/satellites/${satellite.id}/gestures`, headers })
+    ).json();
+    if (view.last) {
+      assert.equal(view.supported, true);
+      assert.equal(view.config.enabled, false);
+      assert.equal(view.last.gesture, 'up');
+      assert.equal(view.last.result, 'capture');
+      return;
+    }
+  }
+  assert.fail('Geste authentifié non reçu');
 });

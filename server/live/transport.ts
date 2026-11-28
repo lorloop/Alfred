@@ -7,9 +7,10 @@ import type { PersonalMemory } from '../memory.js';
 import type { ConnectClientEvent, ConnectServerEvent } from 'openai/resources/live/sideband';
 import type { LiveCreateResponse } from 'openai/resources/live/live';
 import type { DisplayCard, ImageCard, LunaCardRequest, Scope } from '../../shared/types.js';
-import type { ToolResult } from '../../shared/addons.js';
+import { toolFailure, type ToolResult } from '../../shared/addons.js';
 import type { AddonReadOutcome } from '../addons/runtime.js';
 import type { SessionController, SessionTransport } from '../controller.js';
+import { SATELLITE_VOLUME_TOOL, satelliteVolumeTool } from '../satellite-volume.js';
 import { illustrationPrompt } from '../image-illustration.js';
 import { validators } from '../../shared/validation.js';
 import type { PersonalityPreferences } from '../../shared/personality.js';
@@ -21,6 +22,7 @@ import {
 } from './configuration.js';
 import { cardOverlap, cardTokens, DUPLICATE_CARD_OVERLAP } from './card-overlap.js';
 import type { LiveAudioConnection, LiveConnection, LiveGateway } from './gateway.js';
+import { PLAYER_CONTROL_TOOL, playerControlTool, type Player } from '../player.js';
 
 export interface AddonToolBridge {
   tools(profileId?: string | null): {
@@ -38,6 +40,8 @@ export interface AddonToolBridge {
     args?: unknown,
   ): Promise<{ outcome: AddonReadOutcome; tool: ToolResult } | null>;
   sourceLabel(addonId: string): string;
+  /** Outil de lecture d'un module (`play`) : le son part vers le miroir, pas de carte. */
+  isPlayTool?(name: string): boolean;
   /** Sources autorisées pour ce profil : identifiants que le modèle peut nommer. */
   sourcesFor(profileId: string | null): { addonId: string; ref: string | null; label: string }[];
 }
@@ -106,6 +110,23 @@ export interface MailToolBridge {
     args: unknown,
   ): Promise<ToolResult>;
 }
+
+export interface AlarmsToolBridge {
+  tools(profileId?: string | null): {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  }[];
+  handles(name: string): boolean;
+  run(
+    input: { profileId: string | null; profileName: string | null; satelliteId: string | null },
+    name: string,
+    args: unknown,
+  ): { tool: ToolResult; card: LunaCardRequest | null };
+}
+
+/** Lecteur du miroir : lecture demandée par un module, commandes communes. */
+export type PlayerBridge = Pick<Player, 'play' | 'control' | 'playingAnything'>;
 
 interface ActiveSession {
   scope: Scope;
@@ -199,17 +220,6 @@ function cardAnnouncement(card: LunaCardRequest): string {
   const details = card.items.map((item) => item.label + ' : ' + item.value);
   return [card.title, ...details].join(' — ');
 }
-function failureToolResult(summary: string): ToolResult {
-  return {
-    schemaVersion: 1,
-    status: 'failed',
-    result: null,
-    snapshotId: null,
-    actionRunId: null,
-    summary,
-    error: { code: 'unavailable', message: summary, retryable: false },
-  };
-}
 
 // Son des satellites : PCM16 mono 16 kHz dans les deux sens, sans conversion.
 const SATELLITE_AUDIO_FORMAT = { type: 'audio/pcm', rate: 16000 } as const;
@@ -229,12 +239,22 @@ export class LiveTransport implements SessionTransport {
   private audioCatchupListeners = new Set<(scope: Scope) => void>();
   private disposed = false;
   private lastAgentAnnouncementAt = 0;
+  /** Annonces d'alarmes déjà faites dans la conversation en cours. */
+  private alarmNotices: { interactionId: string | null; keys: Set<string> } = {
+    interactionId: null,
+    keys: new Set(),
+  };
   private onClosed: (() => void) | null = null;
   private closeTimer: ReturnType<typeof setTimeout> | null = null;
   private autoIllustration: { abort: AbortController; active: ActiveSession } | null = null;
   private vision: VisionToolBridge | null = null;
   private memory: PersonalMemory | null = null;
   private satelliteOutput: ((satelliteId: string, pcm: Buffer) => void) | null = null;
+  /** Volume du satellite de la conversation, réglé à la voix (outil satellite__volume). */
+  private satelliteVolume: ((satelliteId: string, args: unknown) => ToolResult) | null = null;
+  attachSatelliteVolume(run: (satelliteId: string, args: unknown) => ToolResult) {
+    this.satelliteVolume = run;
+  }
   /** Son de Cornelius vers le satellite de la conversation, au rythme où Live le produit. */
   attachSatelliteOutput(output: (satelliteId: string, pcm: Buffer) => void) {
     this.satelliteOutput = output;
@@ -273,12 +293,20 @@ export class LiveTransport implements SessionTransport {
       agents?: Pick<Agents, 'tools' | 'handles' | 'run' | 'received'>;
       imageGeneration?: ImageGenerationToolBridge;
       mail?: MailToolBridge;
+      alarms?: AlarmsToolBridge;
+      player?: PlayerBridge;
       personality?: (profileId: string | null) => PersonalityPreferences;
+      /** Modèle de délégation à envoyer (vide : celui du mode) ; sinon celui du contrôleur. */
+      delegationModel?: () => string;
     } = {},
     private readonly now: () => number = Date.now,
   ) {}
   attach(controller: SessionController) {
     this.controller = controller;
+  }
+  /** Fournisseur de la conversation en cours, sinon celui choisi pour la suivante. */
+  provider(): 'openai' | 'mistral' {
+    return (this.active?.gateway ?? this.gateway)?.provider === 'mistral' ? 'mistral' : 'openai';
   }
   meteredByDuration(): boolean {
     const provider = (this.active?.gateway ?? this.gateway)?.provider;
@@ -305,7 +333,7 @@ export class LiveTransport implements SessionTransport {
   unavailableReason() {
     if (this.isBlocked()) return 'Connexions IA bloquées dans l’administration.';
     if (!this.gateway)
-      return 'Ajoutez la clé du fournisseur vocal choisi dans Mise en route → Clés et jetons.';
+      return 'Ajoutez la clé du fournisseur vocal choisi dans Clés et accès → Clés et jetons.';
     return null;
   }
   /** Nouvelle clé OpenAI (ou plus de clé) : prise en compte dès la prochaine conversation. */
@@ -409,7 +437,7 @@ export class LiveTransport implements SessionTransport {
       return;
     }
     // Profil rattaché au satellite (choisi dans l’administration), ou conversation anonyme.
-    const profileId = this.controller.snapshot().state.activeProfile?.id ?? null;
+    const profileId = this.controller.activeProfile()?.id ?? null;
     const {
       client: _client,
       audio,
@@ -457,15 +485,15 @@ export class LiveTransport implements SessionTransport {
       !active.satelliteId &&
         this.controller.sessionState().mode !== 4 &&
         this.controller.greetingMode() === 'name' &&
-        this.controller.snapshot().state.activeProfile?.name
-        ? 'Bonjour ' + this.controller.snapshot().state.activeProfile!.name + '.'
+        this.controller.activeProfile()?.name
+        ? 'Bonjour ' + this.controller.activeProfile()!.name + '.'
         : undefined,
       !active.satelliteId &&
         this.controller.sessionState().mode !== 4 &&
         this.controller.greetingMode() === 'free' &&
-        this.controller.snapshot().state.activeProfile?.name
+        this.controller.activeProfile()?.name
         ? 'Salue ' +
-            JSON.stringify(this.controller.snapshot().state.activeProfile!.name) +
+            JSON.stringify(this.controller.activeProfile()!.name) +
             ' en une courte phrase, à ta manière et selon les préférences de style du foyer et de la personne. Retourne seulement la phrase à prononcer.'
         : undefined,
     );
@@ -493,18 +521,21 @@ export class LiveTransport implements SessionTransport {
   /** Configuration Live du profil, avec les réglages du foyer (recherche web, délégation). */
   private configuration(profileId: string | null, voiceOnly = false) {
     return liveConfiguration(
-      this.toolDescriptors(profileId).filter(
-        (tool) =>
-          !voiceOnly ||
-          (!SATELLITE_EXCLUDED_TOOLS.test(tool.name) &&
-            (profileId !== null || !ANONYMOUS_EXCLUDED_TOOLS.test(tool.name))),
+      this.toolDescriptors(profileId).filter((tool) =>
+        // Le volume n’existe que sur un satellite ; le miroir garde ses propres outils.
+        !voiceOnly
+          ? tool.name !== SATELLITE_VOLUME_TOOL
+          : !SATELLITE_EXCLUDED_TOOLS.test(tool.name) &&
+            (profileId !== null || !ANONYMOUS_EXCLUDED_TOOLS.test(tool.name)),
       ),
       this.integrations.personality?.(profileId),
-      this.controller.snapshot().state.delegationMode,
+      this.controller.getDelegationMode(),
       {
         webSearch: this.controller.isWebSearchEnabled(),
         voice: this.controller.getSpeechVoice(),
         voiceOnly,
+        delegationModel:
+          this.integrations.delegationModel?.() ?? this.controller.getDelegationModel(),
       },
     );
   }
@@ -512,16 +543,25 @@ export class LiveTransport implements SessionTransport {
     return (this.integrations.homeAssistant?.tools(profileId !== null).length ?? 0) > 0;
   }
   private toolDescriptors(profileId: string | null) {
+    const addonTools = this.integrations.addons?.tools(profileId) ?? [];
+    // Les commandes de lecture suivent les outils qui jouent, ou ce qui joue déjà.
+    const player =
+      !!this.integrations.player &&
+      (this.integrations.player.playingAnything() ||
+        addonTools.some((tool) => this.integrations.addons?.isPlayTool?.(tool.name)));
     return [
-      ...(this.integrations.addons?.tools(profileId) ?? []),
+      ...addonTools,
+      ...(player ? [playerControlTool] : []),
       ...(this.integrations.actions?.tools(profileId) ?? []),
       ...(this.integrations.homeAssistant?.tools(profileId !== null) ?? []),
       ...(this.integrations.agents?.tools(profileId) ?? []),
       ...(this.integrations.imageGeneration?.tools() ?? []),
       ...(this.integrations.mail?.tools(profileId) ?? []),
+      ...(this.integrations.alarms?.tools(profileId) ?? []),
       // Mode voix compris : la caméra s’allume pendant la conversation pour regarder.
       ...(this.vision?.tools() ?? []),
       ...(this.memory?.tools() ?? []),
+      ...(this.satelliteVolume ? [satelliteVolumeTool] : []),
     ];
   }
   /** Contexte silencieux : la description locale informe la réponse sans être lue à voix haute. */
@@ -605,7 +645,7 @@ export class LiveTransport implements SessionTransport {
     this.logs?.write('info', 'openai', 'Offre média reçue', { interactionId: scope.interactionId });
     active.offer = sdp;
     this.memory?.open(active.scope);
-    active.toolsProfileId = this.controller.snapshot().state.activeProfile?.id ?? null;
+    active.toolsProfileId = this.controller.activeProfile()?.id ?? null;
     // No retry: a timed-out creation may still be open remotely.
     active.response = gateway
       .create(this.configuration(active.toolsProfileId), sdp, active.abort.signal)
@@ -665,6 +705,10 @@ export class LiveTransport implements SessionTransport {
             : 'Connexion Live impossible ; clôture à confirmer. Vérifiez le réseau.',
         );
         if (refused) {
+          // `controller.close()` vient d’armer le délai de clôture, mais rien de distant n’est
+          // ouvert : sans l’annuler ici, il resterait posé sur cette session déjà terminée et
+          // la session suivante n’aurait plus de délai de secours (`??=` ne le recrée pas).
+          this.clearCloseTimer();
           active.finalized = true;
           this.controller.sessionClosed(active.scope.interactionId!);
         }
@@ -716,12 +760,14 @@ export class LiveTransport implements SessionTransport {
     this.closeTimer ??= setTimeout(() => this.finalize(active), 5000);
     this.closeTimer.unref();
   }
+  private clearCloseTimer() {
+    if (!this.closeTimer) return;
+    clearTimeout(this.closeTimer);
+    this.closeTimer = null;
+  }
   private finalize(active: ActiveSession) {
     if (active.finalized || this.active !== active) return;
-    if (this.closeTimer) {
-      clearTimeout(this.closeTimer);
-      this.closeTimer = null;
-    }
+    this.clearCloseTimer();
     this.memory?.close(active.scope);
     active.finalized = true;
     active.abort.abort();
@@ -810,8 +856,7 @@ export class LiveTransport implements SessionTransport {
       scope.interactionId !== active.scope.interactionId
     )
       return;
-    const state = this.controller.snapshot().state;
-    const profileId = state.activeProfile?.id ?? null;
+    const profileId = this.controller.activeProfile()?.id ?? null;
     if (!profileId) return;
     if (active.toolsProfileId !== profileId) {
       const preferences = this.integrations.personality?.(profileId);
@@ -857,7 +902,7 @@ export class LiveTransport implements SessionTransport {
   private greet(active: ActiveSession) {
     if (!active.started || active.finalized || active.closing || active.blocked || active.greeted)
       return;
-    const profileName = this.controller.snapshot().state.activeProfile?.name ?? null;
+    const profileName = this.controller.activeProfile()?.name ?? null;
     if (!profileName) return;
     // Satellite rattaché : la personne vient de dire « Cornelius » et sa demande, sans salut.
     if (active.satelliteId) {
@@ -1232,6 +1277,16 @@ export class LiveTransport implements SessionTransport {
         void this.runMail(active, delegation, item.call_id, args);
         return;
       }
+      if (this.integrations.alarms?.handles(name)) {
+        this.beginTool(active, delegation);
+        this.runAlarms(active, delegation, item.call_id, name, args);
+        return;
+      }
+      if (name === PLAYER_CONTROL_TOOL && this.integrations.player) {
+        this.beginTool(active, delegation);
+        void this.runPlayerControl(active, delegation, item.call_id, args);
+        return;
+      }
       if (this.integrations.addons?.parseTool(name)) {
         this.beginTool(active, delegation);
         void this.runAddon(active, delegation, countKey, item.call_id, name, args);
@@ -1245,6 +1300,18 @@ export class LiveTransport implements SessionTransport {
       if (this.integrations.imageGeneration?.handles(name)) {
         this.beginTool(active, delegation);
         void this.runImageGeneration(active, delegation, item.call_id, name, args);
+        return;
+      }
+      if (name === SATELLITE_VOLUME_TOOL && this.satelliteVolume) {
+        this.beginTool(active, delegation);
+        this.sendItem(
+          active,
+          item.call_id,
+          active.satelliteId
+            ? this.satelliteVolume(active.satelliteId, args)
+            : toolFailure('Le volume se règle seulement sur un satellite.'),
+        );
+        this.finishTool(active, delegation);
         return;
       }
       if (name === 'memory__recall' && this.memory) {
@@ -1269,7 +1336,7 @@ export class LiveTransport implements SessionTransport {
             this.now() + 60_000,
           );
         if (accepted) {
-          const displayed = this.controller.snapshot().state.cards[0];
+          const displayed = this.controller.displayedCards()[0];
           if (displayed) {
             this.rememberTurnCard(active, countKey, 'luna', displayed.id, tokens);
             const references = this.references(active, delegationId || delegation);
@@ -1360,6 +1427,49 @@ export class LiveTransport implements SessionTransport {
       this.now() - state.presence.observedAt < 2000
     );
   }
+  /**
+   * Fait dire une alarme qui sonne ou une échéance manquée, une fois par conversation et par
+   * clé. `busy` : la conversation n'est pas prête à l'entendre maintenant ; `seen` : déjà dit.
+   * `target` : `mirror`, ou le satellite où l'échéance sonne ; une conversation qui se tient
+   * ailleurs n'en entend pas parler.
+   */
+  deliverAlarmNotice(
+    key: string,
+    content: string,
+    target = 'mirror',
+  ): 'delivered' | 'seen' | 'busy' {
+    const active = this.active;
+    if (
+      !active ||
+      (active.satelliteId ?? 'mirror') !== target ||
+      !active.started ||
+      active.closing ||
+      active.finalized ||
+      active.blocked ||
+      active.pending.size ||
+      !sameScope(active.scope, this.controller.scope())
+    )
+      return 'busy';
+    if (this.alarmNotices.interactionId !== active.scope.interactionId)
+      this.alarmNotices = { interactionId: active.scope.interactionId, keys: new Set() };
+    if (this.alarmNotices.keys.has(key)) return 'seen';
+    if (this.controller.voicePhase() !== 'idle' || this.now() - this.lastAgentAnnouncementAt < 8000)
+      return 'busy';
+    if (
+      !this.deliver(active, {
+        type: 'session.commentary.append',
+        content,
+        delegation_id: null,
+      })
+    )
+      return 'busy';
+    this.alarmNotices.keys.add(key);
+    this.lastAgentAnnouncementAt = this.now();
+    this.logs?.write('info', 'alarms', 'Alarme annoncée', {
+      interactionId: active.scope.interactionId,
+    });
+    return 'delivered';
+  }
   deliverAgentTask(profileId: string, task: AgentTaskView): boolean {
     const active = this.active;
     if (
@@ -1371,8 +1481,7 @@ export class LiveTransport implements SessionTransport {
       !sameScope(active.scope, this.controller.scope())
     )
       return false;
-    const state = this.controller.snapshot().state;
-    if (state.voice.phase !== 'idle' || this.now() - this.lastAgentAnnouncementAt < 8000)
+    if (this.controller.voicePhase() !== 'idle' || this.now() - this.lastAgentAnnouncementAt < 8000)
       return false;
     const description = (
       task.output ??
@@ -1414,8 +1523,8 @@ export class LiveTransport implements SessionTransport {
     args: unknown,
   ) {
     const bridge = this.integrations.agents!;
-    const profileId = this.controller.snapshot().state.activeProfile?.id ?? null;
-    let tool = failureToolResult(
+    const profileId = this.controller.activeProfile()?.id ?? null;
+    let tool = toolFailure(
       'Une personne seule et reconnue doit être devant le miroir pour utiliser son agent.',
     );
     try {
@@ -1438,7 +1547,7 @@ export class LiveTransport implements SessionTransport {
         sameScope(active.scope, this.controller.scope())
       ) {
         if (profileId && !this.agentAudience(profileId))
-          tool = failureToolResult(
+          tool = toolFailure(
             'Le résultat personnel attend que cette personne soit seule et reconnue.',
           );
         this.sendItem(active, callId, tool);
@@ -1446,7 +1555,7 @@ export class LiveTransport implements SessionTransport {
       }
     } catch {
       if (!active.closing && !active.finalized && this.active === active)
-        this.sendItem(active, callId, failureToolResult('Hermes est indisponible.'));
+        this.sendItem(active, callId, toolFailure('Hermes est indisponible.'));
     } finally {
       this.finishTool(active, delegation);
     }
@@ -1461,13 +1570,38 @@ export class LiveTransport implements SessionTransport {
     args: unknown,
   ) {
     const bridge = this.integrations.addons!;
-    const profileId = this.controller.snapshot().state.activeProfile?.id ?? null;
+    const profileId = this.controller.activeProfile()?.id ?? null;
     const rawRef = object(args).instanceRef;
     const instanceRef = typeof rawRef === 'string' && rawRef.trim() ? rawRef.trim() : null;
-    let tool: ToolResult = failureToolResult('Résultat indisponible.');
+    let tool: ToolResult = toolFailure('Résultat indisponible.');
+    const play = bridge.isPlayTool?.(name) === true;
+    // Le lecteur ne vit que sur le miroir pour l’instant : rien n’est collecté pour rien.
+    if (play && (active.satelliteId || !this.integrations.player)) {
+      this.sendItem(
+        active,
+        callId,
+        toolFailure(
+          'La lecture se fait sur le miroir, pas sur ce satellite : demandez-la devant le miroir.',
+          'unavailable',
+        ),
+      );
+      this.finishTool(active, delegation);
+      return;
+    }
     try {
       const invoked = await bridge.invoke(name, profileId, instanceRef, active.abort.signal, args);
-      if (invoked) {
+      const playback = invoked?.outcome.ok ? invoked.outcome.playback : null;
+      if (invoked && playback && !active.closing && !active.finalized) {
+        // Le bandeau du lecteur remplace la carte ; l’outil suit l’accusé du miroir.
+        tool = await this.integrations.player!.play(
+          {
+            ...playback,
+            addonId: invoked.outcome.ok ? invoked.outcome.instance.addonId : '',
+            instanceRef: invoked.outcome.ok ? invoked.outcome.instance.ref : null,
+          },
+          active.abort.signal,
+        );
+      } else if (invoked) {
         tool = invoked.tool;
         // Satellite : pas d’écran, le résumé du module suffit à la réponse parlée.
         if (invoked.outcome.ok && !active.closing && !active.finalized && !active.satelliteId) {
@@ -1484,7 +1618,7 @@ export class LiveTransport implements SessionTransport {
           );
           if (shown) {
             this.append(active, 'card-displayed', cardDisplayRule);
-            const displayed = this.controller.snapshot().state.cards[0];
+            const displayed = this.controller.displayedCards()[0];
             if (displayed) {
               const tokens = cardTokens(invoked.outcome.card);
               // Une carte Luna déjà posée pour la même demande et qui redit ce résultat part.
@@ -1510,6 +1644,21 @@ export class LiveTransport implements SessionTransport {
     this.sendItem(active, callId, tool);
     this.finishTool(active, delegation);
   }
+  private async runPlayerControl(
+    active: ActiveSession,
+    delegation: string,
+    callId: string,
+    args: unknown,
+  ) {
+    let tool: ToolResult;
+    try {
+      tool = await this.integrations.player!.control(args, active.abort.signal);
+    } catch {
+      tool = toolFailure('Lecteur indisponible.');
+    }
+    this.sendItem(active, callId, tool);
+    this.finishTool(active, delegation);
+  }
   private async runHomeAssistant(
     active: ActiveSession,
     delegation: string,
@@ -1519,7 +1668,7 @@ export class LiveTransport implements SessionTransport {
   ) {
     let result: ToolResult;
     // Une personne reconnue (ou choisie dans l’administration) doit être active à l’appel.
-    const recognized = this.controller.snapshot().state.activeProfile !== null;
+    const recognized = this.controller.activeProfile() !== null;
     try {
       result = await this.integrations.homeAssistant!.run(
         args,
@@ -1528,7 +1677,7 @@ export class LiveTransport implements SessionTransport {
         recognized,
       );
     } catch {
-      result = failureToolResult('Home Assistant indisponible.');
+      result = toolFailure('Home Assistant indisponible.');
     }
     this.sendItem(active, callId, result);
     this.finishTool(active, delegation);
@@ -1543,7 +1692,7 @@ export class LiveTransport implements SessionTransport {
     const parsed = object(args);
     const actionRef = typeof parsed.actionRef === 'string' ? parsed.actionRef : null;
     const confirmationId = typeof parsed.confirmationId === 'string' ? parsed.confirmationId : null;
-    const profileId = this.controller.snapshot().state.activeProfile?.id ?? null;
+    const profileId = this.controller.activeProfile()?.id ?? null;
     let tool: ToolResult;
     try {
       tool = actionRef
@@ -1555,21 +1704,22 @@ export class LiveTransport implements SessionTransport {
             confirmationId,
             signal: active.abort.signal,
           })
-        : failureToolResult('Action inconnue.');
+        : toolFailure('Action inconnue.');
     } catch (error) {
       this.logs?.write('warn', 'openai', 'Action HTTP interrompue', {
         interactionId: active.scope.interactionId,
         error,
       });
-      tool = failureToolResult('Action indisponible.');
+      tool = toolFailure('Action indisponible.');
     }
     this.sendItem(active, callId, tool);
     this.finishTool(active, delegation);
   }
   private async runMail(active: ActiveSession, delegation: string, callId: string, args: unknown) {
-    const state = this.controller.snapshot().state;
+    const profile = this.controller.activeProfile();
     // « Cette image » : la carte image affichée dans cette conversation, s’il y en a une.
-    const shown = state.cards
+    const shown = this.controller
+      .displayedCards()
       .map((card) =>
         card.content.cardType === 'image'
           ? /^\/api\/generated-images\/([a-f0-9-]{36})\.webp$/u.exec(card.content.imageUrl)?.[1]
@@ -1580,8 +1730,8 @@ export class LiveTransport implements SessionTransport {
     try {
       tool = await this.integrations.mail!.run(
         {
-          profileId: state.activeProfile?.id ?? null,
-          profileName: state.activeProfile?.name ?? null,
+          profileId: profile?.id ?? null,
+          profileName: profile?.name ?? null,
           interactionId: active.scope.interactionId,
           callId,
           shownImageId: shown ?? null,
@@ -1593,7 +1743,42 @@ export class LiveTransport implements SessionTransport {
         interactionId: active.scope.interactionId,
         error,
       });
-      tool = failureToolResult('Envoi par e-mail indisponible.');
+      tool = toolFailure('Envoi par e-mail indisponible.');
+    }
+    this.sendItem(active, callId, tool);
+    this.finishTool(active, delegation);
+  }
+  private runAlarms(
+    active: ActiveSession,
+    delegation: string,
+    callId: string,
+    name: string,
+    args: unknown,
+  ) {
+    const profile = this.controller.activeProfile();
+    let tool: ToolResult;
+    try {
+      const outcome = this.integrations.alarms!.run(
+        {
+          profileId: profile?.id ?? null,
+          profileName: profile?.name ?? null,
+          satelliteId: active.satelliteId,
+        },
+        name,
+        args,
+      );
+      tool = outcome.tool;
+      // Satellite : pas d’écran, le résumé suffit à la réponse parlée.
+      if (outcome.card && !active.satelliteId && !active.closing && !active.finalized)
+        if (this.controller.showCard(active.scope, callId, outcome.card, this.now() + 60_000))
+          this.append(active, 'card-displayed', cardDisplayRule);
+    } catch (error) {
+      this.logs?.write('warn', 'alarms', 'Outil des alarmes interrompu', {
+        interactionId: active.scope.interactionId,
+        tool: name,
+        error,
+      });
+      tool = toolFailure('Alarmes indisponibles.');
     }
     this.sendItem(active, callId, tool);
     this.finishTool(active, delegation);
@@ -1604,7 +1789,7 @@ export class LiveTransport implements SessionTransport {
     callId: string,
     args: unknown,
   ) {
-    const profileId = this.controller.snapshot().state.activeProfile?.id ?? null;
+    const profileId = this.controller.activeProfile()?.id ?? null;
     let tool: ToolResult;
     try {
       tool = await this.vision!.look(
@@ -1620,7 +1805,7 @@ export class LiveTransport implements SessionTransport {
         interactionId: active.scope.interactionId,
         error,
       });
-      tool = failureToolResult('Vision locale indisponible.');
+      tool = toolFailure('Vision locale indisponible.');
     }
     this.sendItem(active, callId, tool);
     this.finishTool(active, delegation);
@@ -1633,13 +1818,13 @@ export class LiveTransport implements SessionTransport {
     args: unknown,
   ) {
     const bridge = this.integrations.imageGeneration!;
-    const profileId = this.controller.snapshot().state.activeProfile?.id ?? null;
+    const profileId = this.controller.activeProfile()?.id ?? null;
     let outcome: { tool: ToolResult; card: ImageCard | null };
     try {
       if (name === 'image__recall') {
         outcome = bridge.recall
           ? bridge.recall(args, profileId)
-          : { tool: failureToolResult('Rappel d’image indisponible.'), card: null };
+          : { tool: toolFailure('Rappel d’image indisponible.'), card: null };
       } else {
         // Une demande explicite coupe l’illustration automatique et toute image en cours.
         this.cancelAutoIllustration();
@@ -1650,7 +1835,7 @@ export class LiveTransport implements SessionTransport {
         interactionId: active.scope.interactionId,
         error,
       });
-      outcome = { tool: failureToolResult('Génération d’image indisponible.'), card: null };
+      outcome = { tool: toolFailure('Génération d’image indisponible.'), card: null };
     }
     // Le résultat de l’outil suffit : Luna l’annonce une fois. Une consigne ou un commentaire
     // de plus faisait dire deux fois que l’image était affichée.
@@ -1690,7 +1875,7 @@ export class LiveTransport implements SessionTransport {
           { prompt, seed: null },
           abort.signal,
           true,
-          this.controller.snapshot().state.activeProfile?.id ?? null,
+          this.controller.activeProfile()?.id ?? null,
         );
         if (
           outcome.card &&

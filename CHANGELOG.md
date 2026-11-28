@@ -1,10 +1,294 @@
 # Historique des changements
 
-Cette page retrace les grandes étapes de Cornelius, de la plus récente à la plus ancienne. Elle s’appuie sur l’historique Git et sur les notes datées des anciens documents. Aucune version n’est encore publiée : tout se trouve sous « Non publié ».
+Cette page retrace les grandes étapes de Cornelius, de la plus récente à la plus ancienne. Elle s’appuie sur l’historique Git et sur les notes datées des anciens documents. Chaque version publiée porte un tag Git (`v0.2.0`) et une release sur GitHub ; ce qui est fait depuis, sur la branche principale, se trouve sous « Non publié ».
 
 Le fonctionnement actuel est décrit dans la [documentation](docs/README.md). Ce qui reste à faire est dans la [feuille de route](docs/developpement/feuille-de-route.md).
 
 ## Non publié
+
+Rien pour l’instant.
+
+## 0.4.1 · 2026-11-25
+
+Cornelius fait écouter la radio, un podcast ou un son sur le miroir, et les modules gagnent l’outil de lecture et les jetons facultatifs. La voix Mistral fonctionne enfin, et le miroir ne se dit plus « pas configuré » avec une clé Mistral seule. L’administration suit le serveur Live (OpenAI, Localive ou un autre serveur compatible), et le miroir soigne ses cartes et ses informations permanentes.
+
+### 2026-11-24 : informations permanentes adaptées au contenu
+
+**Corrigé**
+
+- **Miroir : une information permanente ne déborde plus sur ses voisines.** Une ligne à valeur longue (un titre d’actualité) élargissait sa tuile jusqu’à passer par-dessus les modules suivants. Le miroir adapte maintenant la mise en page au contenu : la valeur principale réduit sa taille pour tenir sur une ligne (« SP95-E10 1,807 € »), une ligne dont la valeur est une phrase se replie sur deux lignes dans une tuile plus large, et les lignes des cartes suivent la même règle. Aucun changement à faire dans les modules. Voir la [référence](docs/modules/reference.md#laffichage-permanent).
+
+**Modifié**
+
+- **Miroir : cartes retouchées.** La teinte de la famille (météo, transports, web…) revient dans le libellé, en trait sous le titre, en lueur derrière la valeur et à l’amorce des séparateurs. Le contenu se dépose ligne après ligne à l’arrivée de la carte (sans effet en mouvement réduit). Sur un écran vertical (1080 x 1920 et au-delà), les lignes de la carte principale, jusque-là masquées, s’affichent dans sa moitié droite.
+
+### 2026-11-24 : lecteur audio du miroir
+
+**Ajouté**
+
+- **Lecteur audio du miroir.** Un module peut faire écouter une radio, un podcast ou un son sur le miroir (« mets France Inter ») : un bandeau montre le logo, le titre et un bouton **Arrêter**. Le son baisse quand Cornelius écoute, se coupe quand il parle (un podcast se met en pause), et revient après. « Arrête la musique », « remets la radio » et « plus fort » sont des commandes communes à tous les modules. Le serveur relaie le flux : la page du miroir ne contacte aucun service extérieur et sa politique de sécurité ne change pas. Le miroir seulement pour l’instant. Voir [Le lecteur audio](docs/fonctionnalites/lecteur-audio.md) ([#62](https://github.com/lfpoulain/Cornelius/issues/62), proposé par [LucQuebec](https://github.com/LucQuebec)).
+- **Modules : outil de lecture.** Un outil déclare `play: true` ; `collect` reçoit `context.play` et rend une demande `playback` (flux https direct, titre, précision, logo, `live` ou `file`), que le cœur contrôle et joue. Ajout compatible `apiVersion: 1`, `minCoreVersion: '0.4.1'`. Voir la [référence](docs/modules/reference.md#loutil-de-lecture) ; un module de démonstration est dans `tests/e2e/modules/lecteur_demo`.
+- **Mot d’appel et musique** : un banc d’essai hors ligne (`perception/wake_music_bench.py`) et un protocole d’essai dans la pièce. Voir [Mot d’appel et musique](docs/developpement/mesure-mot-appel-musique.md).
+
+### 2026-11-24 : voix et délégation selon le serveur Live
+
+**Modifié**
+
+- **Voix et modèles : l’administration suit le serveur Live.** Avec OpenAI, la délégation garde ses trois modes, sans liste de modèles. Avec Localive, reconnu à sa liste de modèles, la voix devient « Voix féminine » ou « Voix masculine » (Localive parle avec ses propres voix) et la délégation affiche son cerveau, réglé dans Localive. Avec un autre serveur compatible, seule la liste de ses modèles de délégation reste, sans `gpt-live-1`. La liste se lit d’elle-même ; un modèle choisi pour un serveur personnalisé n’est plus envoyé à OpenAI.
+
+### 2026-11-23 : jetons facultatifs, lignes lisibles sur le miroir
+
+**Ajouté**
+
+- **Modules : jeton facultatif.** Un jeton déclaré dans `secrets` peut porter `optional: true` quand le module fonctionne sans, avec moins de fonctions (par exemple l’horaire sans le temps réel). Absent, il est proposé dans la carte du module (« Ce module peut utiliser… ») sans badge « Jeton manquant » ni blocage de « Ajouter une source », et **Clés et jetons** le marque « Facultatif ». Voir la [référence](docs/modules/reference.md#les-secrets) ([lfpoulain/cornelius-modules#34](https://github.com/lfpoulain/cornelius-modules/pull/34)).
+
+**Corrigé**
+
+- **Miroir : une étiquette longue ne coupe plus la valeur.** Sur les lignes de l’affichage permanent et des cartes, la valeur (un prix, une heure) garde sa largeur ; seule l’étiquette se replie sur deux lignes, puis se termine par « … ». Les pense-bêtes du jour gardent l’heure entière et replient leur texte ([#59](https://github.com/lfpoulain/Cornelius/issues/59), signalé par [LucQuebec](https://github.com/LucQuebec)).
+
+### 2026-11-23 : la voix Mistral enfin audible, miroir honnête
+
+**Corrigé**
+
+- **Voix Mistral** : la dépendance `@livekit/rtc-node` manquait. Le SDK de Mistral l’exige pour toute session vocale Node et la refuse avant même d’appeler l’API : chaque conversation Mistral échouait en silence, quelle que soit la clé. Elle s’installe maintenant avec Cornelius ([#61](https://github.com/lfpoulain/Cornelius/pull/61), par [gedar52](https://github.com/gedar52)).
+- **Miroir** : avec une clé Mistral et aucune clé OpenAI, le miroir annonçait à tort « Cornelius n’est pas encore configuré ». Il suit désormais la clé du fournisseur vocal choisi, comme la liste de préparation et l’administration, et un serveur qui ne diffuse pas encore sa configuration ne bloque pas non plus.
+
+## 0.4.0 · 2026-11-20
+
+Cornelius s’enrichit depuis l’administration : un catalogue de modules à installer d’un clic, et la mise à jour de Cornelius lui-même. Home Assistant commande les modes, ventilateurs, scripts et scènes, et règle la consigne des thermostats. Les modules gagnent les icônes dans les cartes et la lecture binaire, un module sans source ne prend plus la place d’un module réglé, et la mémoire devient utilisable avec un modèle local. L’administration est réorganisée, et un audit complet du code apporte de nombreuses corrections.
+
+### 2026-11-20 : modules sans source et suites de relecture
+
+**Corrigé**
+
+- **Modules** : un module sans source n’est plus proposé au modèle. Une Météo livrée sans source pouvait être choisie à la place d’un module réglé du même genre (Météo Canada, Météo libre…) et répondre « aucun module configuré » (#13, #53). Une personne reconnue ne voit que les modules qui ont une source active du foyer ou de son profil ; tant que personne n’est reconnu, un module est proposé dès qu’une source active existe. La consigne de délégation ne nomme plus de module précis.
+- **Modules → client HTTP** : l’encodage d’une réponse est fixé à la lecture, et chaque module reçoit sa copie des en-têtes : un module qui modifiait les en-têtes d’une réponse du cache partagé changeait le texte lu par les autres. `createTestModule` décode avec l’encodage déclaré, comme le cœur.
+- **Mémoire** : dans un même lot, deux corrections à identifiant inventé sur un même sujet nouveau, ou un ajout suivi d’une telle correction, ne deviennent plus deux souvenirs contradictoires. Le sujet est comparé sans casse ni espaces superflus.
+- **Home Assistant → thermostats** : sans `target_temp_step`, relire l’ancienne consigne (20 °C pour 20,5 °C demandés) ne confirme plus un changement qui n’a pas eu lieu.
+- **Home Assistant → modes** : les boutons d’un mode (`input_boolean`) disent « Activer » et « Désactiver ».
+- **Satellites** : chaque demande d’association est liée à sa connexion, avec un identifiant temporaire ; une reconnexion invalide l’ancienne demande, et une demande en attente expire après cinq minutes. Un appareil qui se reconnecte sous le même nom ne peut plus reprendre la demande d’un autre. Le protocole reste en version 1.
+- **Dépendances** : `body-parser` 2.4.0 (avis de sécurité GHSA-27r3-jxmh-p828, non exploitable dans Cornelius, qui sert son API avec Fastify).
+- **Documentation** : la référence des modules ne contient plus la copie de son début insérée au milieu du tableau `AddonDefinition`.
+
+### 2026-11-12 : la météo hors de France
+
+**Ajouté**
+
+- Administration : la carte « Météo » précise que Météo Concept couvre la France seulement et renvoie, ailleurs, vers Météo libre (Open-Meteo, sans jeton), avec un lien vers **Installer des modules**. Même précision dans la fiche du module et la documentation des modules (#47).
+
+### 2026-11-12 : satellite Android
+
+**Ajouté**
+
+- Page [Le satellite Android](docs/fonctionnalites/satellite-android.md) : un téléphone comme satellite vocal, voix seule, mot d’appel calculé sur le téléphone. L’application est tierce, séparée du dépôt, et ne demande aucun changement du serveur ; la page l’annonce dès son en-tête.
+- L’accès hors du réseau local par un tunnel WireGuard : un seul port UDP ouvert, une adresse privée présentée à Cornelius, et les quatre pièges de la double redirection.
+
+**Modifié**
+
+- [Les satellites audio](docs/fonctionnalites/satellites.md) et [la documentation](docs/README.md) renvoient vers la page du satellite Android.
+
+### 2026-11-12 : icônes dans les cartes des modules
+
+**Ajouté**
+
+- Modules : une carte et l’affichage permanent peuvent porter des icônes, sur la valeur principale et devant chaque ligne (`icon`, facultatif). Liste fermée `cardIcons` (noms Lucide : soleil, nuages, pluie, neige, verglas, orage, brouillard, vent, thermomètre, alerte…), dessinée par le miroir à la taille du texte. Les icônes sont décoratives : le texte et l’oral ne changent pas. Aucun changement pour les modules existants.
+
+### 2026-11-12 : lecture binaire pour les modules
+
+**Ajouté**
+
+- Modules : `bytes()` sur la réponse du client HTTP rend le corps brut, sans décodage. Un module peut désormais lire un format binaire, que `text()` abîmait sans retour : les flux temps réel GTFS-RT (protobuf) des transports en commun, une image, une archive. Le texte n’est plus décodé qu’à la demande, et le cache partagé compte la taille réelle en octets. Aucun changement pour les modules existants. `createTestModule` accepte une réponse simulée en `Uint8Array`.
+
+### 2026-11-12 : mémoire avec un modèle local
+
+**Corrigé**
+
+- Mémoire : avec un fournisseur personnalisé (Ollama par exemple), un petit modèle propose souvent un fait nouveau sous la forme d’une correction (`update`) vers un identifiant qu’il invente. Le lot entier était rejeté, et rien n’était retenu. Une correction vers un identifiant inconnu devient désormais un ajout, mais seulement si le profil n’a aucun souvenir du même sujet : sinon le lot reste rejeté, pour ne pas garder deux faits contradictoires (« Préfère le thé. » et « Préfère le café. »). Un oubli vers un identifiant inconnu reste rejeté. Un identifiant connu, de ce profil ou d’un autre, garde la vérification stricte, et chaque fait doit toujours citer ses preuves (#45).
+
+### 2026-11-11 : installation des modules et mises à jour
+
+**Ajouté**
+
+- **Installer des modules** : nouvelle rubrique de l’administration. Le dépôt officiel cornelius-modules et d’autres dépôts git publics (GitHub, GitLab, Gitea, Forgejo, Codeberg) y proposent leurs modules, à installer ou désinstaller d’un clic. Le catalogue est lu sans exécuter de code ; les dépôts sont copiés à un commit précis dans `data/modules` (`CORNELIUS_MANAGED_MODULES_DIR`), sans git. Les mises à jour des dépôts sont cherchées et appliquées à la demande (recherche quotidienne avec `CORNELIUS_UPDATE_CHECK=1`, désactivée par défaut) ; tout prend effet au redémarrage, rappelé par un bandeau.
+- **Mise à jour de Cornelius** : carte dans **État du système**. Sur `main`, dernière version publiée ; sur une autre branche, la branche distante. `scripts/update.sh` et `scripts/update.ps1` arrêtent Cornelius, avancent le dépôt (avance rapide seulement, refusée sur des fichiers modifiés), mettent à jour les dépendances, recompilent et relancent, puis reviennent en arrière en cas d’échec. Sous Home Assistant, la mise à jour reste celle de l’application.
+
+### 2026-11-11 : suites de l’audit du code
+
+**Corrigé**
+
+- **Administration** : Agents et Home Assistant se rétablissent quand la première lecture a échoué ; une relecture ancienne n’écrase plus un enregistrement récent d’agent ; « Tester le micro » ne se lance plus deux fois et libère le micro si l’on quitte la rubrique ; le prix par minute en cours de saisie n’est plus écrasé à la fin d’une conversation ; le compteur des commandes HTTP suit les ajouts ; les gestes des satellites non enregistrés demandent confirmation avant de quitter la rubrique ; « Annuler » est grisé pendant la vérification d’une source ; deux choix rapprochés de l’écran de veille s’enregistrent tous les deux ; le curseur de l’orbe ne revient plus en arrière pendant le glissement.
+- **Accessibilité** : le focus revient au bouton d’origine après une confirmation annulée (réseau local, satellites, serveur, clés, profils, agent) ; la suppression d’un profil se ferme avec Échap ; le testeur de reconnaissance n’annonce plus ses scores en continu ; deux formulaires du même module n’ont plus d’identifiants en double.
+- **Voix** : avec Mistral, un micro débranché est reconnu comme une panne de périphérique et le miroir propose de réactiver la voix.
+- **Perception** : une erreur d’allumage de caméra (modèles de visages absents…) est affichée dans l’administration au lieu d’être avalée ou de couper la liaison ; une erreur d’analyse ou de commande ne fait plus tomber la détection de parole et le mot d’appel ; en caméra du navigateur, une même image n’est plus analysée ni comptée plusieurs fois ; le mot d’appel se recharge après une erreur passagère.
+- **Serveur** : un minuteur de clôture resté armé après une création refusée ; des diagnostics (« Ouvrez le miroir… ») qui restaient publiés après la disparition de leur cause ; les tampons SMTP vidés après STARTTLS ; le repli de la mémoire personnalisée sur Chat Completions limité aux réponses 404, 405 et 501 ; l’heure de fin d’un capteur Home Assistant dans le fuseau du foyer ; un satellite trop lent déconnecté au lieu d’accumuler le son ; `/api/health` et les User-Agent annoncent la version réelle.
+- **Scripts** : `PORT` de `.env` lu comme le fait Node (guillemets, espaces, dernière occurrence) sous Linux et Windows ; Node 25 et plus refusé au démarrage, comme le demande `package.json` ; `dev.sh` s’arrête dès que Vite meurt.
+
+**Modifié**
+
+- **Chargement** : l’administration ne télécharge plus three.js ni la pile audio du miroir ; les modèles de visages et du mot d’appel ne sont plus relus du disque à chaque allumage de caméra ou retour en veille ; le transport Live ne reconstruit plus l’état complet pour lire un seul champ ; le journal et la liste de l’écran de veille font moins d’accès disque.
+- **Retiré** : la dépendance `@livekit/rtc-node`, jamais utilisée ; huit classes CSS, deux fonctions d’API et quelques méthodes serveur mortes.
+- **Doublons** : une seule alerte « Lecture impossible · Réessayer » (`LoadError`) et un seul brouillon décimal (`useDecimalDraft`) dans l’administration ; côté serveur, les résultats d’outil passent par `toolResult` et `toolFailure`.
+- **Tests** : une seule aide de connexion pour les tests navigateur (`tests/e2e/env.ts`) ; `forbidOnly` en CI ; les `push` ne lancent la CI que sur `main` et `beta`.
+
+### 2026-11-10 : administration réorganisée
+
+**Modifié**
+
+- **Administration → barre latérale** : six groupes, dans l’ordre où l’on s’en sert, à la place de trois : **Pour commencer** (Mise en route, Clés et accès), **Conversation** (Quand il écoute, Voix et modèles, Personnaliser Cornelius), **Les personnes** (Le foyer et les visages, Mémoire), **Ce qu’il sait faire** (Modules, Agents), **Le miroir** (Micro et haut-parleurs, Caméra et reconnaissance, Orbe et écran de veille, Satellites audio) et **Diagnostic** (État du système, Journal).
+- **Mise en route** ne porte plus que la liste des étapes. Les cartes qui la suivaient ont leur rubrique : **Clés et accès** (`#access` : Clés et jetons, Mot de passe administrateur, Accès depuis le réseau local) et **Voix et modèles** (`#assistant` : Voix de Cornelius, Délégation, Temps de conversation). Les étapes « Clé OpenAI » et « Mot de passe administrateur » y mènent par un bouton (« Saisir la clé », « Changer le mot de passe »).
+- **Délégation : recherches et actions** quitte les réglages avancés de « Quand il écoute » pour « Voix et modèles », avec le fournisseur et la voix.
+- **Taille de l’orbe** quitte « Personnaliser Cornelius » pour la rubrique « Écran de veille », renommée **Orbe et écran de veille**.
+- Les messages du serveur et du miroir qui renvoyaient à « Mise en route → Clés et jetons » disent « Clés et accès → Clés et jetons ». Les adresses des autres rubriques ne changent pas.
+- **Mise en route → Miroir ouvert** : l’étape distingue le miroir sur cet écran (bouton) du miroir sur un autre écran, dont elle donne l’adresse sur le réseau local.
+- **Clés et jetons → Extraction des souvenirs** (ex-« Mémoire personnalisée ») : le fournisseur se choisit d’abord (OpenAI par défaut, Mistral, ou « Mon serveur ») ; l’adresse, le modèle et le secours ne sont demandés qu’avec « Mon serveur ». Le champ « Nom affiché », qui ne servait nulle part, n’est plus proposé.
+- **Temps de conversation** : le prix par minute de Mistral n’apparaît plus quand la conversation passe par OpenAI.
+- **Orbe et écran de veille** : « Revenir à 100 % » est un vrai bouton ; avec l’album Google Photos, les images locales deviennent un secours replié.
+
+**Corrigé**
+
+- **Sécurité, réseau local** : les contrôles d’accès lisaient l’adresse brute, alors que le routeur décode les `%xx` : `/%61pi/state` était servi comme `/api/state` à un appareil non autorisé. Ils lisent désormais le chemin décodé ; `/voice-audio` rejoint les chemins réservés aux appareils autorisés.
+- **Satellites** : recharger le miroir, ou l’ouvrir dans un autre onglet, ne coupe plus la conversation en cours sur un satellite.
+- **Satellites avec Mistral** : une question dite d’une traite après « Cornelius » n’est plus perdue ; le son reçu avant la fin de la connexion attend au lieu d’être jeté.
+- **Caméra** : une caméra débranchée un instant, ou muette après une mise en veille, est rouverte toute seule (après 1 s, puis toutes les 2 à 15 s) et l’administration affiche « Caméra déconnectée » entre-temps. La caméra du navigateur se rouvre de même.
+- **Installation Linux** : relancer l’installateur sur une machine avec carte graphique ne casse plus ONNX Runtime.
+- **Tests navigateur** : le serveur de test n’écoute plus sur le réseau local et ne s’annonce plus aux satellites.
+- Tests : la liste des notices se compare sans tenir compte des fins de ligne ; le dossier temporaire du test de suppression de profil s’efface après la fermeture de la base ; les specs de vision et d’images ne dépendent plus des modèles installés sur le poste.
+
+### 2026-11-09 : suites de relecture (couleur, bouton, fin de parole, volume)
+
+**Corrigé**
+
+- **Home Assistant → couleur** : une teinte sombre (`[128, 0, 128]`), relue par Home Assistant à pleine intensité (`[255, 0, 255]`), est maintenant confirmée : les deux couleurs sont comparées à pleine intensité.
+- **Satellites → volume à la voix** : la fiche du satellite dans l’administration suit un réglage fait à la voix. Au volume 0, Cornelius rappelle que les sonneries du satellite (réveils, minuteurs, rappels) sont muettes aussi.
+
+**Documentation**
+
+- Confidentialité : le bouton du satellite coupe le micro en veille et ferme la conversation pendant une conversation.
+- Satellites et administration : le délai de fin de parole propre au satellite est pris à l’ouverture, un changement vaut pour la conversation suivante ; volume 0 et sonneries.
+- Home Assistant et architecture : couleur et blanc de `home_assistant__control`, comparaison à pleine intensité.
+- Test de la route `POST /api/admin/home-assistant/control` avec `rgbColor`.
+
+### 2026-11-08 : consigne des thermostats
+
+**Ajouté**
+
+- **Home Assistant → Régler les thermostats** (désactivé par défaut) : nouvel outil `home_assistant__climate`, pour la consigne seulement (« mets le bureau à 20 degrés »). La valeur est ramenée à la plage et au pas du thermostat, envoyée par `climate/set_temperature` puis confirmée par relecture ; un thermostat arrêté est refusé, le mode n’est jamais changé. Réglage `climateControl` de `PATCH /api/admin/home-assistant/access`, table `home_assistant_climate`. Les thermostats restent lisibles par `home_assistant__read`.
+
+### 2026-11-08 : modes, ventilateurs, scripts et scènes
+
+**Ajouté**
+
+- **Home Assistant** : `input_boolean.*` (modes, « passe en mode nuit »), `fan.*`, `script.*` et `scene.*` se commandent avec `home_assistant__control`. Un script se lance (`turn_on`) et s’arrête (`turn_off`), une scène s’active seulement ; leur lancement est confirmé par la mise à jour de l’état. Les ventilateurs et scènes suivent l’exposition par défaut de Home Assistant pour l’import Assist. L’administration affiche « Lancer », « Arrêter » ou « Activer » selon le type.
+
+**Changé**
+
+- `input_boolean.*` passe des capteurs (lecture seule) aux appareils commandables. À la mise à jour, les `input_boolean` déjà cochés sont décochés : une sélection faite pour lire un mode ne devient pas une autorisation de le changer. Recochez ceux que Cornelius doit pouvoir changer.
+
+### 2026-11-08 : nouveaux appareils Home Assistant signalés
+
+**Ajouté**
+
+- **Home Assistant** : un appareil apparu dans Home Assistant depuis le dernier enregistrement de la sélection est marqué « Nouveau » dans la liste, avec un compteur ; champ `newEntities` de la vue, ligne « Nouvel appareil Home Assistant à cocher » au journal. Rien ne devient utilisable sans être coché.
+
+### 2026-11-08 : temps de conversation
+
+**Ajouté**
+
+- **Mise en route → Temps de conversation** : minutes et nombre de conversations d’aujourd’hui, du mois et du mois précédent, dans le fuseau du foyer (70 jours gardés), par fournisseur vocal. Le coût n’est estimé que pour le temps passé avec Mistral, facturé à la minute, et avec un prix par minute saisi (aucun par défaut, en $ ou en €) ; OpenAI, facturé aux jetons, n’a pas d’estimation. Seule une conversation devenue prête est comptée, y compris quand la clôture n’est pas acquittée. Table `voice_usage_days`, routes `GET /api/admin/voice-usage` et `PATCH /api/admin/voice-usage/price`.
+
+- Gestes configurables des satellites compatibles. Un geste peut couper le micro, qui se rouvre au bouton.
+
+### Album Google Photos dans l’écran de veille
+
+**Ajouté**
+
+- Source expérimentale Google Photos : lien d’album partagé, aperçu, actualisation réglable et retour aux images locales. Les images sont relayées depuis Google sans import sur disque, sans clé API ni connexion au compte. Le connecteur dépend du format non officiel de la page partagée et ne lit que sa page initiale (500 entrées au maximum). Voir [les réglages et limites](docs/fonctionnalites/google-photos.md).
+
+## 0.3.0 · 2026-11-09
+
+Les satellites gagnent le bouton qui ferme la conversation, le volume à la voix et une fin de parole propre à chacun. Home Assistant règle la couleur et le blanc des lumières. S’y ajoutent les alarmes, minuteurs et rappels, le déclencheur Home Assistant et le serveur Live compatible.
+
+### 2026-11-09 : réglages migrés dans le formulaire des modules
+
+**Corrigé**
+
+- Modules : le formulaire d’une source montre ses réglages migrés par `configMigrate` quand le module a augmenté sa `configVersion`. Les nouveaux champs n’y apparaissent plus vides ou éteints alors que la collecte, elle, les remplissait. Rien n’est écrit en base avant l’enregistrement du formulaire, et une migration qui échoue laisse voir les réglages enregistrés tels quels.
+
+### 2026-11-08 : volume du satellite à la voix
+
+**Ajouté**
+
+- Outil vocal `satellite__volume`, proposé seulement dans une conversation de satellite : « parle plus fort », « moins fort » (deux crans) ou « mets le volume à 5 » (0 à 10). Le volume est enregistré comme depuis l’administration et envoyé aussitôt au satellite (`settings`).
+
+### 2026-11-08 : couleur et blanc des lumières
+
+**Ajouté**
+
+- **Home Assistant → couleur des lumières** : « mets le salon en bleu », « blanc chaud au bureau ». L’outil `home_assistant__control` reçoit `rgbColor` (`[r, g, b]`, 0 à 255) et `colorTempKelvin` (1500 à 9000 K, ramené à la plage de l’ampoule), seulement pour `turn_on` et une lumière qui les accepte (`color`, `colorTemp` dans le catalogue, lus dans `supported_color_modes`). La commande n’est confirmée que si l’état relu les montre, à 40 par canal et 150 K près. Plus besoin d’une action HTTP par couleur.
+
+### 2026-11-08 : fin de parole propre à chaque satellite
+
+**Ajouté**
+
+- **Satellites audio → Fin de parole sur ce satellite** : « Comme le foyer » (par défaut) ou un délai propre (5 s à 1 min dans l’administration, 3 à 300 s par l’API), pour sa conversation seulement. Champ `silenceCloseMs` des satellites (`PATCH /api/admin/satellites/:id`), table `satellite_silence`.
+
+### 2026-11-08 : bouton du satellite pendant une conversation
+
+**Ajouté**
+
+- Message satellite `{"type":"session","action":"end"}` : le bouton pressé pendant une conversation de ce satellite la ferme (raison « Fin de conversation au bouton du satellite. »), sans attendre le silence. Ignoré pour la conversation d’un autre satellite ou du miroir. `welcome` annonce `features: ["session_end"]`, pour que le firmware ne change le rôle du bouton qu’avec un serveur qui le comprend.
+
+### 2026-11-06 : démarrage depuis Home Assistant, serveur Live compatible
+
+**Ajouté**
+
+- Variable `CORNELIUS_LIVE_BASE_URL` : la conversation OpenAI (miroir et satellites) passe par un serveur compatible avec l’API Live, par exemple sur le réseau local, à la place de `https://api.openai.com/v1`. Création, fin de session et WebSocket Live suivent cette adresse. Voir [Configuration](docs/reference/configuration.md).
+- **Mise en route → Voix de Cornelius → Serveur Live** : la même adresse se règle dans l’administration, sans redémarrage, et passe avant `.env`. Routes `GET` et `PATCH /api/admin/live-endpoint`.
+- **Délégation : recherches et actions → Modèle de délégation** : liste « Selon le mode » (par défaut), `gpt-6-luna`, `gpt-6-astra`, et les modèles du serveur Live lus avec « Charger la liste » (`POST /api/admin/live-endpoint/models`). Un modèle choisi remplace celui du mode ; la vitesse et le raisonnement du mode restent. Route `PATCH /api/admin/delegation-model` et champ `delegationModel` de l’état.
+- Route `POST /api/trigger/start`, ouverte au réseau local, avec un jeton facultatif `CORNELIUS_TRIGGER_TOKEN` (en-tête `Authorization: Bearer`, ou **Mise en route → Clés et jetons → Jeton de déclenchement**) ; sans jeton, un appel venant d’un navigateur est refusé : une automatisation Home Assistant (`rest_command`), par exemple au geste d’une baguette, ouvre une conversation comme le bouton **Démarrer**. Ni cookie ni en-tête `Origin` ; réseau local seulement, 30 appels par minute. La réponse donne `started`, `phase` et `reason`. Voir [Démarrer Cornelius depuis Home Assistant](docs/fonctionnalites/home-assistant.md#démarrer-cornelius-depuis-home-assistant).
+
+### 2026-11-03 : fermeture après la première réponse
+
+**Ajouté**
+
+- **Fin de parole → Fermer après la première réponse** (désactivée par défaut) : la conversation se ferme dès que Cornelius a fini de répondre à la première demande, l’accueil ne comptant pas. Fonctionne dans toutes les ouvertures et sur les satellites ; après la fermeture, on rouvre comme après un silence. Réglage `PATCH /api/admin/reply-close` et champ `replyClose` de l’état.
+
+### 2026-11-02 : alarmes, minuteurs et rappels
+
+**Ajouté**
+
+- Module natif **Alarmes et rappels** (Modules → Au quotidien), décrit dans [Les alarmes et les rappels](docs/fonctionnalites/alarmes-et-rappels.md) : réveils à heure fixe, répétés ou non, minuteurs et rappels, pour le foyer ou une personne. Le serveur les tient dans la base, les fait sonner même sans conversation, arrête une sonnerie sans réponse après une durée réglable (5 min par défaut) et note manquée une échéance passée de plus d’un quart d’heure pendant un arrêt. La page permet de créer, arrêter et supprimer une échéance.
+- Outils vocaux `alarms__set`, `alarms__list` et `alarms__cancel` : « réveille-moi à 7 h en semaine », « mets un minuteur de 10 minutes pour les pâtes », « rappelle-moi d’appeler le garage demain à 14 h », « annule le minuteur ». Le serveur calcule l’heure et l’affiche dans une carte ; une personne non reconnue ne règle que des échéances du foyer. Activer ou couper les alarmes relance la conversation en cours.
+- Sonnerie sur le miroir : carte ambrée au-dessus de l’orbe, écran de veille retiré, sonnerie au volume croissant (« Bips », « Alerte » ou l’un des six sons d’ouverture, réglable avec un bouton **Écouter**) ; un rappel sonne avec un carillon doux et ne montre son texte qu’à son propriétaire seul et reconnu. Une conversation coupe le son : Cornelius annonce ce qui sonne, « arrête » ou « encore dix minutes » y répondent (`alarms__respond`). Une échéance manquée est dite une fois à la conversation suivante, un rappel personnel seulement à son propriétaire.
+- Satellites : une échéance réglée sur un satellite y sonne, si son firmware annonce `features: ["ring"]` dans `hello` (sinon, ou déconnecté, sur le miroir). Messages `ring` (start, stop) et `ring: action stop` (bouton), ajoutés au protocole version 1 sans le changer. La conversation qui s’ouvre sur ce satellite coupe la sonnerie et Cornelius l’y annonce.
+- Bandeau au-dessus des informations permanentes, avec leur typographie : minuteur en cours et son compte à rebours à la seconde, prochain réveil (« 07:00, demain »), pense-bêtes du jour. Comme les informations permanentes, il ne s’affiche que devant une personne, avec les échéances du foyer et celles de la personne reconnue.
+
+## 0.2.0 · 2026-11-02
+
+Première version publiée : tout ce qui suit, du premier dépôt Git à la mémoire sur un serveur compatible OpenAI. C’est la version que reprend l’application [Home Assistant](https://github.com/lfpoulain/cornelius-ha).
+
+### 2026-11-02 : mémoire sur un serveur compatible OpenAI
+
+**Ajouté**
+
+- Fournisseur de l’extraction mémoire au choix, dans **Mise en route → Clés et jetons → Mémoire personnalisée** : « OpenAI » (par défaut), « Mistral » ou un serveur compatible OpenAI de la maison, par exemple Ollama (contribution de thibautrey, #12). On y renseigne le nom, l’URL de base, la clé `CUSTOM_OPENAI_API_KEY` et le modèle, proposé par la détection des modèles ou choisi à la main. La demande passe par l’API Responses, puis par Chat Completions quand le serveur ne la connaît pas, et la réponse est vérifiée avec le schéma mémoire avant d’être appliquée. Le réglage de la voix et celui des images ne changent pas.
+- Secours mémoire au choix, quand le fournisseur personnalisé échoue : « Aucun » (par défaut avec ce fournisseur), « OpenAI » ou « Mistral ». Avec « Aucun », une extraction qui échoue n’est envoyée à aucun autre service.
+
+**Modifié**
+
+- L’extraction mémoire ne suit plus le fournisseur de la conversation : elle a son propre choix. Sans réglage, elle reste chez OpenAI, et une installation qui avait choisi Mistral comme voix garde Mistral pour la mémoire.
+
+### 2026-11-01 : add-on Home Assistant
+
+**Ajouté**
+
+- Cornelius tourne comme application (add-on) de Home Assistant OS, dans le dépôt séparé [cornelius-ha](https://github.com/lfpoulain/cornelius-ha), à ajouter à la boutique de Home Assistant : serveur et perception sur la box, miroir sur un autre appareil. Page [Installer dans Home Assistant](docs/installation/home-assistant.md).
+- `CORNELIUS_SUPERVISED=1` : sous un superviseur autre que systemd, un redémarrage demandé par l’administration quitte simplement au lieu de relancer le serveur en arrière-plan, et un démarrage incomplet (port HTTPS déjà pris) arrête le serveur pour que le superviseur le voie.
+- `CORNELIUS_TRUST_LOOPBACK=0` : une requête venue de `127.0.0.1` n’est plus traitée comme l’ordinateur du miroir (miroir sans autorisation, mot de passe par défaut accepté). L’add-on s’en sert, car sur le réseau de l’hôte la boucle locale est partagée avec Home Assistant et ses autres applications. Sans la variable, rien ne change.
+
+**Corrigé**
+
+- Sous Linux et macOS, l’annonce mDNS des satellites répond enfin aux recherches : la socket était liée à l’adresse de l’interface et ne recevait aucun paquet multicast, si bien qu’un satellite ne trouvait pas Cornelius seul. Windows n’est pas concerné et reste inchangé.
 
 ### 2026-10-29 : ARM64 et Raspberry Pi
 

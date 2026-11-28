@@ -28,9 +28,11 @@ Ne publiez jamais ce fichier : il contient le mot de passe et les clés. Il est 
 
 | Variable | Défaut | Effet | Lue par |
 |---|---|---|---|
-| `OPENAI_API_KEY` | vide | Clé de l’API OpenAI, valeur de secours : une clé saisie dans **Mise en route → Clés et jetons** passe avant. Sans clé, aucune conversation ne s’ouvre et la mémoire ne retient rien. La rubrique **Mise en route** affiche alors l’étape **Clé OpenAI** à faire. Sert aussi aux images « Avec OpenAI ». | serveur |
-| `MISTRAL_API_KEY` | vide | Clé de l’API Mistral, avec l’accès Voice Agents, valeur de secours comme la clé OpenAI. Utilisée seulement quand **Mise en route → Voix de Cornelius → Fournisseur de la conversation** vaut « Mistral · Voxtral 3 » : conversation et mémoire. Voir [Le fournisseur vocal](../fonctionnalites/fournisseur-vocal.md). | serveur |
-| `CORNELIUS_ADMIN_PASSWORD` | `cornelius` (écrit par `npm run setup`) | Mot de passe de départ de l’administration, 4 caractères au moins. Un mot de passe choisi dans **Mise en route** ou avec `npm run password` le remplace (seule son empreinte est gardée en base). Le serveur refuse de démarrer sans lui. Tant qu’il vaut `cornelius`, la **Mise en route** demande de le changer. | serveur |
+| `OPENAI_API_KEY` | vide | Clé de l’API OpenAI, valeur de secours : une clé saisie dans **Clés et accès → Clés et jetons** passe avant. Sans clé, aucune conversation ne s’ouvre et la mémoire ne retient rien. La rubrique **Mise en route** affiche alors l’étape **Clé OpenAI** à faire. Sert aussi aux images « Avec OpenAI ». | serveur |
+| `MISTRAL_API_KEY` | vide | Clé de l’API Mistral, avec l’accès Voice Agents, valeur de secours comme la clé OpenAI. Sert à la conversation quand **Voix et modèles → Voix de Cornelius → Fournisseur de la conversation** vaut « Mistral · Voxtral 3 », et à la mémoire quand **Clés et accès → Clés et jetons → Extraction des souvenirs** la règle sur Mistral. Voir [Le fournisseur vocal](../fonctionnalites/fournisseur-vocal.md). | serveur |
+| `CORNELIUS_LIVE_BASE_URL` | vide (`https://api.openai.com/v1`) | Valeur de secours : une adresse saisie dans **Voix et modèles → Voix de Cornelius → Serveur Live** passe avant, sans redémarrage. Adresse de base d’un serveur compatible avec l’API Live d’OpenAI, par exemple `http://192.168.1.50:8000/v1`, utilisée à la place d’OpenAI quand le fournisseur de la conversation est OpenAI. Elle sert à la création et à la fin des sessions (`POST /live/sessions`, `…/hangup`) et aux WebSocket Live (`ws(s)://…/live/sessions` et `…/attach`, `http` devenant `ws`). `OPENAI_API_KEY` lui est envoyée dans `Authorization: Bearer` : mettez une valeur quelconque si le serveur n’en demande pas. Le serveur doit parler le protocole Live (`session.start`, `session.input_audio.append`…), pas celui de l’API Realtime. Une adresse invalide (autre que http ou https, ou avec identifiants, requête ou fragment) empêche le démarrage. La mémoire et les images OpenAI ne sont pas concernées. | serveur |
+| `CUSTOM_OPENAI_API_KEY` | vide | Clé du serveur compatible OpenAI chargé de l’extraction des souvenirs (une adresse tenue à la maison, par exemple Ollama), valeur de secours comme les deux autres. L’URL de base, le modèle et le fournisseur se règlent dans **Clés et accès → Clés et jetons → Extraction des souvenirs**. Voir [La mémoire](../fonctionnalites/memoire.md#qui-lit-la-conversation). | serveur |
+| `CORNELIUS_ADMIN_PASSWORD` | `cornelius` (écrit par `npm run setup`) | Mot de passe de départ de l’administration, 4 caractères au moins. Un mot de passe choisi dans **Clés et accès** ou avec `npm run password` le remplace (seule son empreinte est gardée en base). Le serveur refuse de démarrer sans lui. Tant qu’il vaut `cornelius`, la **Mise en route** demande de le changer. | serveur |
 | `CORNELIUS_LOGIN_RATE_LIMIT` | `10` | Nombre de tentatives de connexion à l’administration permises par minute. Entier de 1 ou plus. | serveur |
 
 ## Serveur et base de données
@@ -40,6 +42,7 @@ Ne publiez jamais ce fichier : il contient le mot de passe et les clés. Il est 
 | `PORT` | `3000` | Port du serveur, de 1024 à 65535, en HTTP sur la machine elle-même (`127.0.0.1`) seulement. La perception s’y connecte, et Vite y renvoie ses requêtes en développement. Les autres appareils passent par `CORNELIUS_HTTPS_PORT`. | serveur, perception, Vite, scripts |
 | `CORNELIUS_DATABASE` | `data/cornelius.sqlite` | Chemin de la base SQLite, relatif à la racine du projet. Le journal s’écrit dans un dossier `logs/` placé à côté, et les copies de sécurité de la base aussi. La valeur spéciale `:memory:` garde la base en mémoire vive, sans fichier : elle sert aux tests. | serveur |
 | `CORNELIUS_PERCEPTION_TOKEN` | créé par `npm run setup` | Jeton partagé entre le serveur et la perception, 32 caractères au moins. Sans lui, la perception refuse de démarrer et le serveur la refuse. | serveur, perception |
+| `CORNELIUS_TRIGGER_TOKEN` | vide | Jeton facultatif des déclencheurs externes. `POST /api/trigger/start` ouvre une conversation, comme le bouton **Démarrer**. Sans jeton, toute machine du réseau local peut l’appeler (un navigateur est refusé). Avec un jeton, l’appel doit envoyer `Authorization: Bearer <jeton>`. Un jeton saisi dans l’administration passe avant. Voir [Démarrer Cornelius depuis Home Assistant](../fonctionnalites/home-assistant.md#démarrer-cornelius-depuis-home-assistant). | serveur |
 
 ## Réseau local
 
@@ -48,6 +51,7 @@ Voir [Accès depuis le réseau local](../utilisation/reseau-local.md).
 | Variable | Défaut | Effet | Lue par |
 |---|---|---|---|
 | `CORNELIUS_LAN` | `1` | `0`, `false`, `non` ou `no` : seul l’ordinateur lui-même ouvre le miroir et l’administration. Sinon, les appareils du réseau local y accèdent en HTTPS. | serveur |
+| `CORNELIUS_DEV_PORT` | `5173` | Port de l’interface de développement (Vite), de 1024 à 65535 et différent de `PORT`. Le serveur accepte cette origine. | serveur, Vite, scripts dev et stop |
 | `CORNELIUS_HTTPS_PORT` | `PORT` + 443 (`3443`) | Port HTTPS ouvert au réseau local, de 1024 à 65535 et différent de `PORT`. | serveur |
 | `CORNELIUS_TLS_CERT`, `CORNELIUS_TLS_KEY` | vides | Certificat et clé (fichiers PEM) à utiliser. Sans eux, Cornelius crée un certificat dans `data/tls` et le recrée quand l’adresse de la machine change, en gardant la même clé (celle que retiennent les satellites audio). | serveur |
 | `CORNELIUS_MDNS` | `1` | `0`, `false`, `non` ou `no` : Cornelius ne s’annonce plus sur le réseau local (mDNS, service `_cornelius._tcp`) ; les [satellites audio](../fonctionnalites/satellites.md) ont alors besoin d’une adresse fixe. | serveur |
@@ -61,7 +65,9 @@ Voir [Accès depuis le réseau local](../utilisation/reseau-local.md).
 | `CORNELIUS_PRIM_API_KEY` | vide | Jeton PRIM d’Île-de-France Mobilités, utilisé par le module **Transports**. Un jeton saisi dans l’administration passe avant. Sans lui, le module affiche le badge « Jeton manquant ». | serveur |
 | `CORNELIUS_SMTP_PASSWORD` | vide | Mot de passe du compte d’envoi des e-mails (module **E-mail**), ou mot de passe d’application Gmail ou iCloud. Un mot de passe saisi dans l’administration passe avant. Le serveur, l’adresse d’envoi et les destinataires se règlent seulement dans **Modules → E-mail**. Voir [L’envoi par e-mail](../fonctionnalites/envoi-par-e-mail.md). | serveur |
 | `CORNELIUS_TIMEZONE` | `Europe/Paris` | Fuseau horaire du foyer (nom IANA, par exemple `Indian/Reunion` ou `America/Montreal`), donné aux modules : « aujourd’hui », « ce soir », les heures des rendez-vous et le changement de jour à minuit. Un nom inconnu est signalé au journal et remplacé par Europe/Paris. | serveur |
-| `CORNELIUS_MODULES_DIR` | `cornelius-modules` à côté du dossier de Cornelius | Dossier des [modules externes](../modules/README.md#modules-externes), lu au démarrage en plus de `addons/`. Un chemin relatif part du dossier de lancement. | serveur |
+| `CORNELIUS_MODULES_DIR` | `cornelius-modules` à côté du dossier de Cornelius | [Dossier local](../modules/README.md#dossier-local) de modules, lu au démarrage en plus de `addons/`. Un chemin relatif part du dossier de lancement. | serveur |
+| `CORNELIUS_MANAGED_MODULES_DIR` | `data/modules` | Dépôts et modules choisis dans [Installer des modules](../modules/README.md#installer-des-modules). | serveur |
+| `CORNELIUS_UPDATE_CHECK` | `0` | `1` : Cornelius cherche seul, une fois par jour, les mises à jour de Cornelius et des dépôts de modules, et télécharge le catalogue d’un dépôt jamais lu à l’ouverture de **Installer des modules**. Sans rien appliquer. À `0`, rien ne part sans un clic sur un bouton de l’administration. | serveur |
 | `CORNELIUS_SECRET_<NOM>` | aucune | Secret d’une commande HTTP (module **Commandes HTTP** de la rubrique **Modules**). Une commande l’utilise dans un en-tête ou dans son corps en écrivant `${secret:<NOM>}`. Par exemple, `CORNELIUS_SECRET_PORTAIL_TOKEN` se cite `${secret:PORTAIL_TOKEN}`. | serveur |
 
 Les valeurs de `.env` ne sont jamais copiées dans la base ; un jeton saisi dans l’administration y est enregistré, sur cet ordinateur. Aucun n’est montré dans le journal, et les secrets `CORNELIUS_SECRET_*` ne se placent que dans `.env`. Où les obtenir est expliqué dans les fiches des modules ([Météo](../../addons/weather/README.md), [Transports](../../addons/transit/README.md)) et dans [Les modules](../modules/README.md).
@@ -115,6 +121,8 @@ Ces variables existent dans le code, mais ne se mettent pas dans `.env` en usage
 | `CORNELIUS_ORIGIN` | Adresse du serveur pour un générateur d’images lancé à la main. Le serveur passe déjà cette adresse au générateur qu’il lance. Défaut : `http://127.0.0.1:3000`. | générateur d’images |
 | `PYTHONUTF8` | Mis à `1` par le serveur pour les programmes Python qu’il lance, afin que leurs messages restent lisibles sous Windows. | Python |
 | `CORNELIUS_E2E_PORT` | Port du serveur lancé par les tests navigateur (`npm run test:e2e`). Défaut : `3101`. | `tests/e2e/env.ts`, `playwright.config.ts` |
+| `CORNELIUS_SUPERVISED` | `1`, `true`, `oui` ou `yes` : un superviseur relance le serveur quand il s’arrête. Un redémarrage demandé par l’administration se contente de quitter, et un démarrage incomplet (port HTTPS déjà pris) arrête le serveur au lieu de le laisser à moitié lancé. Mis par l’[add-on Home Assistant](../installation/home-assistant.md) ; sous systemd, `INVOCATION_ID` suffit. | serveur |
+| `CORNELIUS_TRUST_LOOPBACK` | `1` par défaut : une requête venue de `127.0.0.1` est celle de l’ordinateur du miroir, servie sans autorisation. `0`, `false`, `non` ou `no` : elle a les droits d’un appareil du réseau local (pages publiques, connexion, demande d’association d’un satellite ; le miroir et l’API demandent une autorisation par mot de passe). La perception et le générateur d’images restent réservés à la boucle locale, avec leur jeton. Mis à `0` par l’[add-on Home Assistant](../installation/home-assistant.md), dont la boucle locale est partagée avec Home Assistant et ses autres applications. | serveur |
 
 ## Les ports
 
@@ -122,7 +130,7 @@ Ces variables existent dans le code, mais ne se mettent pas dans `.env` en usage
 |---|---|---|
 | `3000` | Le serveur sur cet ordinateur : miroir (`/`), administration (`/admin`), API et liaison avec la perception. | `PORT` dans `.env` |
 | `3443` | Le même serveur en HTTPS, pour les autres appareils du réseau local. | `CORNELIUS_HTTPS_PORT` (désactivé par `CORNELIUS_LAN=0`) |
-| `5173` | L’interface en développement (Vite), avec rechargement à chaud. Lancée seulement par `scripts/dev.sh` ou `scripts\dev.ps1`. | fixe, dans `vite.config.ts` |
+| `5173` | L’interface en développement (Vite), avec rechargement à chaud. Lancée seulement par `scripts/dev.sh` ou `scripts\dev.ps1`. | `CORNELIUS_DEV_PORT` |
 | `3101` | Le serveur des tests navigateur. | `CORNELIUS_E2E_PORT` |
 | `5353` (UDP) | L’annonce mDNS de Cornelius, pour que les satellites audio le trouvent. | `CORNELIUS_MDNS` |
 

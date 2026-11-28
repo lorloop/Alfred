@@ -1,12 +1,14 @@
 import {
   AddonCollectError,
   addonScope,
+  toolResult,
   type AddonArgumentValue,
   type AddonDefinition,
   type AddonDisplay,
   type AmbientDisplay,
   type AddonHttpClient,
   type AddonInstance,
+  type AddonPlayback,
   type AddonPresentation,
   type AddonSearchField,
   type AddonSearchResult,
@@ -19,6 +21,7 @@ import { compile, validators } from '../../shared/validation.js';
 import type { DiagnosticLog } from '../logs.js';
 import type { AddonRepository } from '../storage.js';
 import { configFieldErrors, type ConfigFieldError } from './config-errors.js';
+import { blockedHost } from '../player-stream.js';
 
 /** Un calendrier change rarement : un relevé peut rester valable une journée. */
 const maxFreshMs = 24 * 60 * 60_000;
@@ -96,6 +99,11 @@ export interface AddonReadSuccess {
   stale: boolean;
   /** Rien à signaler, dit par le module lui-même (« rien de prévu »). */
   empty: boolean;
+  /**
+   * Demande de lecture contrôlée, rendue seulement par un outil `play` ; `null` quand cet
+   * outil n'a rien à jouer (la carte et la phrase du module sont alors utilisées).
+   */
+  playback?: AddonPlayback | null;
 }
 
 export interface AddonReadFailure {
@@ -142,6 +150,35 @@ function instanceKey(instance: AddonInstance): string {
   ]);
 }
 
+/**
+ * Écart d'une demande de lecture au contrat, ou null : schéma, puis adresses https sans
+ * identifiants (un schéma ne voit pas `https://moi:secret@…`), hors du réseau local.
+ */
+export function playbackProblem(playback: unknown): string | null {
+  if (!validators.addonPlayback(playback))
+    return (validators.addonPlayback.errors ?? [])
+      .slice(0, 3)
+      .map((error) => `${error.instancePath || '/'} ${error.message ?? ''}`.trim())
+      .join(' ; ');
+  for (const [field, raw] of [
+    ['url', playback.url],
+    ['imageUrl', playback.imageUrl],
+  ] as const) {
+    if (raw === null) continue;
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      return `/${field} adresse illisible`;
+    }
+    if (url.protocol !== 'https:') return `/${field} https attendu`;
+    if (url.username || url.password) return `/${field} identifiants interdits`;
+    // Le relais le refuserait de toute façon : dit dès la demande, avec le champ en cause.
+    if (blockedHost(url.hostname)) return `/${field} adresse du réseau local`;
+  }
+  return null;
+}
+
 function fail(
   summary: string,
   error: AddonReadFailure['error'],
@@ -183,14 +220,31 @@ export class AddonRuntime {
     return this.addons.get(id);
   }
 
-  /** Outils exposés à Luna, préfixés par l'identifiant d'addon et limités au profil actif. */
+  /**
+   * Outils exposés à Luna, préfixés par l'identifiant d'addon et limités au profil actif. Un
+   * module sans source n'est pas proposé : sinon le modèle peut le choisir à la place d'un module
+   * réglé qui fait la même chose (une météo sans source contre une météo réglée). Personne
+   * reconnue : il faut une source du foyer ou de son profil. Session anonyme : le module n'est
+   * écarté que s'il n'a aucune source, pour personne ; sinon un outil personnel apparaîtrait puis
+   * disparaîtrait à la reconnaissance.
+   */
   tools(profileId: string | null = null): AddonToolDescriptor[] {
     const authorized = this.sourcesFor(profileId);
+    const withAnySource =
+      profileId === null
+        ? new Set(
+            this.options.instances
+              .listInstances()
+              .filter((instance) => instance.enabled)
+              .map((instance) => instance.addonId),
+          )
+        : null;
     return this.list().flatMap((addon) => {
       const sources = authorized.filter((source) => source.addonId === addon.id);
+      if (sources.length === 0 && !withAnySource?.has(addon.id)) return [];
       return addon.tools.map((tool) => ({
         name: `${addon.id}${toolSeparator}${tool.name}`,
-        description: this.describeTool(addon, tool.description, sources, profileId !== null),
+        description: this.describeTool(tool.description, sources),
         parameters: toolParameters(tool),
       }));
     });
@@ -198,20 +252,12 @@ export class AddonRuntime {
 
   /**
    * La description porte les sources autorisées : le modèle tient ses identifiants du
-   * tooling seul, jamais d'un contexte livré à l'ouverture. Tant que le propriétaire n'est
-   * pas résolu (session anonyme du mode 1), la description reste neutre : l'identité est
-   * ajoutée après reconnaissance, et une négation prématurée serait contredite.
+   * tooling seul, jamais d'un contexte livré à l'ouverture. Sans source visible (session
+   * anonyme, seules des sources personnelles existent), la description reste neutre : elles
+   * sont ajoutées après reconnaissance.
    */
-  private describeTool(
-    addon: AddonDefinition,
-    description: string,
-    sources: { ref: string | null; label: string }[],
-    resolved: boolean,
-  ): string {
-    if (sources.length === 0)
-      return resolved
-        ? `${description} Aucune source « ${addon.sourceLabel} » n’est autorisée pour ce profil.`
-        : description;
+  private describeTool(description: string, sources: { ref: string | null; label: string }[]) {
+    if (sources.length === 0) return description;
     const list = sources
       .map((source) => (source.ref ? `${source.ref} (${source.label})` : source.label))
       .join(', ');
@@ -229,6 +275,17 @@ export class AddonRuntime {
     const addon = this.addons.get(addonId);
     if (!addon || !addon.tools.some((tool) => tool.name === toolName)) return null;
     return { addonId, toolName };
+  }
+
+  /** L'outil Live est-il un outil de lecture (`play`) d'un module connu ? */
+  isPlayTool(name: string): boolean {
+    const parsed = this.parseTool(name);
+    return (
+      !!parsed &&
+      this.addons
+        .get(parsed.addonId)!
+        .tools.some((tool) => tool.name === parsed.toolName && tool.play === true)
+    );
   }
 
   sourceLabel(addonId: string): string {
@@ -276,6 +333,7 @@ export class AddonRuntime {
       signal,
       query,
       Object.keys(checked.args).length ? checked.args : null,
+      tool.play === true,
     );
     return { outcome, tool: this.toolResult(outcome) };
   }
@@ -387,6 +445,7 @@ export class AddonRuntime {
         label: secret.label,
         url: secret.url ?? null,
         note: secret.note ?? null,
+        optional: secret.optional === true,
         configured: this.secret(secret.name) !== undefined,
       })),
     }));
@@ -503,8 +562,10 @@ export class AddonRuntime {
     signal: AbortSignal,
     query: string | null = null,
     args: ToolArgs | null = null,
+    play = false,
   ): Promise<AddonReadOutcome> {
-    const onDemand = query !== null || args !== null;
+    // Un outil de lecture est toujours à la demande : un flux ne se ressert pas d'un cache.
+    const onDemand = query !== null || args !== null || play;
     const addon = this.addons.get(addonId);
     if (!addon)
       return fail('Ce module est inconnu.', {
@@ -516,11 +577,14 @@ export class AddonRuntime {
     if ('ok' in resolved) return resolved;
     const instance = resolved.instance;
     let snapshot: ModuleSnapshot;
+    let playback: AddonPlayback | undefined;
     try {
       if (signal.aborted) throw new AddonCollectError('unavailable', 'Collecte annulée.', true);
-      snapshot = onDemand
-        ? await this.collectQuery(instance, addon, { query, args }, signal)
-        : await this.ensureSnapshot(instance, addon, signal);
+      if (onDemand) {
+        const collected = await this.collectQuery(instance, addon, { query, args, play }, signal);
+        snapshot = collected.snapshot;
+        playback = collected.playback;
+      } else snapshot = await this.ensureSnapshot(instance, addon, signal);
       if (signal.aborted || !this.isCurrent(instance))
         throw new AddonCollectError('unavailable', 'Collecte annulée ou source modifiée.', true);
     } catch (error) {
@@ -575,6 +639,7 @@ export class AddonRuntime {
       addonId: addon.id,
       instanceRef: instance.ref,
       title: presentation.title,
+      ...(presentation.icon ? { icon: presentation.icon } : {}),
       primaryValue: presentation.primaryValue,
       subtitle: presentation.subtitle,
       description: presentation.description,
@@ -600,39 +665,47 @@ export class AddonRuntime {
         retryable: false,
       });
     }
-    return { ok: true, instance, snapshot, presentation, stale, card, empty };
+    if (!play) return { ok: true, instance, snapshot, presentation, stale, card, empty };
+    if (playback === undefined)
+      return { ok: true, instance, snapshot, presentation, stale, card, empty, playback: null };
+    const problem = playbackProblem(playback);
+    if (problem) {
+      // Le détail reste au journal : il peut citer une adresse que l'oral n'a pas à dire.
+      this.options.logs?.write('error', 'addon', 'Demande de lecture non conforme', {
+        addonId,
+        instanceId: instance.id,
+        problem: problem.slice(0, 300),
+      });
+      return fail('Données reçues mais illisibles.', {
+        code: 'malformed',
+        message: 'Demande de lecture non conforme.',
+        retryable: false,
+      });
+    }
+    return { ok: true, instance, snapshot, presentation, stale, card, empty, playback };
   }
 
   toolResult(outcome: AddonReadOutcome): ToolResult {
     if (outcome.ok) {
-      return {
-        schemaVersion: 1,
-        status: outcome.empty ? 'empty' : outcome.stale ? 'stale' : 'succeeded',
-        result: {
-          addonId: outcome.instance.addonId,
-          instanceRef: outcome.instance.ref,
-          title: outcome.presentation.title,
-          value: outcome.presentation.primaryValue,
-          summary: outcome.presentation.summary,
-          data: outcome.snapshot.data,
+      return toolResult(
+        outcome.empty ? 'empty' : outcome.stale ? 'stale' : 'succeeded',
+        outcome.presentation.summary,
+        {
+          result: {
+            addonId: outcome.instance.addonId,
+            instanceRef: outcome.instance.ref,
+            title: outcome.presentation.title,
+            value: outcome.presentation.primaryValue,
+            summary: outcome.presentation.summary,
+            data: outcome.snapshot.data,
+            snapshotId: outcome.snapshot.snapshotId,
+            stale: outcome.stale,
+          },
           snapshotId: outcome.snapshot.snapshotId,
-          stale: outcome.stale,
         },
-        snapshotId: outcome.snapshot.snapshotId,
-        actionRunId: null,
-        summary: outcome.presentation.summary,
-        error: null,
-      };
+      );
     }
-    return {
-      schemaVersion: 1,
-      status: outcome.status,
-      result: null,
-      snapshotId: null,
-      actionRunId: null,
-      summary: outcome.summary,
-      error: outcome.error,
-    };
+    return toolResult(outcome.status, outcome.summary, { error: outcome.error });
   }
 
   private async ensureSnapshot(
@@ -682,9 +755,9 @@ export class AddonRuntime {
   private async collectQuery(
     instance: AddonInstance,
     addon: AddonDefinition,
-    request: { query: string | null; args: ToolArgs | null },
+    request: { query: string | null; args: ToolArgs | null; play: boolean },
     signal: AbortSignal,
-  ): Promise<ModuleSnapshot> {
+  ): Promise<{ snapshot: ModuleSnapshot; playback: AddonPlayback | undefined }> {
     const startedAt = this.now();
     const validateConfig = this.validator(
       this.configValidators,
@@ -704,6 +777,7 @@ export class AddonRuntime {
       timeZone: this.timeZone,
       ...(request.query !== null ? { query: request.query } : {}),
       ...(request.args !== null ? { args: request.args } : {}),
+      ...(request.play ? { play: true as const } : {}),
     });
     if (signal.aborted || !this.isCurrent(instance))
       throw new AddonCollectError('unavailable', 'Collecte annulée ou source modifiée.', true);
@@ -723,7 +797,7 @@ export class AddonRuntime {
       status: collection.empty ? 'empty' : 'ready',
       durationMs: fetchedAt - startedAt,
     });
-    return {
+    const snapshot: ModuleSnapshot = {
       schemaVersion: 1,
       snapshotId: `${addon.id}:${instance.ref ?? instance.id}:q${sequence}`.slice(0, 128),
       cacheKey: `${addon.id}:${instance.ref ?? instance.id}:query`.slice(0, 256),
@@ -738,6 +812,8 @@ export class AddonRuntime {
       status: collection.empty ? 'empty' : 'ready',
       data: collection.data as Record<string, unknown>,
     };
+    // Lue seulement pour un outil de lecture : ailleurs, une demande rendue est ignorée.
+    return { snapshot, playback: request.play ? collection.playback : undefined };
   }
 
   private isCurrent(instance: AddonInstance): boolean {
@@ -857,6 +933,32 @@ export class AddonRuntime {
         retryable: described.retryable,
       });
       return empty;
+    }
+  }
+
+  /**
+   * Réglages d'une source tels que le formulaire de l'administration les montre : migrés par
+   * `configMigrate`, comme à la collecte, sans rien écrire en base (c'est l'enregistrement du
+   * formulaire qui fixe la nouvelle `configVersion`). Une migration qui échoue, ou qui ne rend
+   * pas un objet, laisse les réglages enregistrés tels quels et une trace au journal.
+   */
+  editableConfig(instance: AddonInstance): Record<string, unknown> {
+    const addon = this.addons.get(instance.addonId);
+    if (!addon) return instance.config;
+    try {
+      const config: unknown = this.migrateConfig(addon, instance);
+      if (config && typeof config === 'object' && !Array.isArray(config))
+        return config as Record<string, unknown>;
+      throw new Error('La migration ne rend pas un objet.');
+    } catch (error) {
+      this.options.logs?.write('warn', 'addon', 'Migration des réglages impossible', {
+        addonId: addon.id,
+        instanceId: instance.id,
+        fromVersion: instance.configVersion,
+        toVersion: addon.configVersion,
+        message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+      });
+      return instance.config;
     }
   }
 

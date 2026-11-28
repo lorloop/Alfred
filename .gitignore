@@ -27,3 +27,5 @@ brag-output*/
 .venv-*/
 # Réglages de l’éditeur JetBrains.
 .idea/
+# Essais locaux, hors dépôt.
+experiments/

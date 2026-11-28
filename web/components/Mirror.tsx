@@ -6,6 +6,12 @@ import type { MirrorConnection } from '../useMirror';
 import { BrowserCamera } from '../camera/BrowserCamera';
 import { Orb } from './Orb';
 import { AmbientModules } from './AmbientModules';
+import { CardIconView } from './card-icons';
+import { rowKind } from './fit';
+import { AlarmRinging } from './AlarmRinging';
+import { AlarmBand } from './AlarmBand';
+import { NowPlaying } from './NowPlaying';
+import { usePlayer } from '../audio/player';
 import { Screensaver, type ScreensaverScene } from './Screensaver';
 import { screensaverWoken } from './screensaver-wake';
 import { useVoice } from '../audio/useVoice';
@@ -22,14 +28,6 @@ import {
   type PeopleMemory,
   type PresencePerson,
 } from './steady-people';
-
-export const phaseLabels: Record<SessionPhase, string> = {
-  idle: 'En veille',
-  connecting: 'Connexion en cours',
-  ready: 'Prêt',
-  closing: 'Fermeture en cours',
-  blocked: 'Session indisponible',
-};
 
 /** Statut annoncé au lecteur d’écran, dans les mots du miroir. */
 const mirrorPhaseLabels: Record<SessionPhase, string> = {
@@ -274,6 +272,8 @@ export function Mirror({ connection }: { connection: MirrorConnection }) {
   }, [preparation.ready, preparation.busy]);
   const { readAudio, audioLocked } = useVoice(state, fresh);
   useMeasures(state, fresh, readAudio);
+  // Le son joue même sous l’écran de veille : le lecteur ne dépend pas de l’affichage.
+  const { player, context: playerContext } = usePlayer(state);
   // Une conversation tenue par un satellite : le miroir reste au repos et dit seulement où.
   const satelliteName =
     fresh &&
@@ -341,6 +341,8 @@ export function Mirror({ connection }: { connection: MirrorConnection }) {
   // un regard (carte, image en cours). Le bouton « Activer la voix » ne sert qu’à une personne
   // présente : sa venue le fait revenir.
   const screensaver = state?.screensaver;
+  // Une échéance qui sonne réveille le miroir, même sans personne devant.
+  const alarmRinging = fresh && (state?.alarms?.ringing.length ?? 0) > 0;
   const [screensaverScene, setScreensaverScene] = useState<ScreensaverScene>('off');
   // Un glissement de souris ou de doigt sur la peinture la retire, le temps de s’en servir.
   const screensaverSwiped = useScreensaverSwipe(
@@ -357,6 +359,7 @@ export function Mirror({ connection }: { connection: MirrorConnection }) {
       !voiceOnlyActive &&
       !satelliteName &&
       !imageActivity &&
+      !alarmRinging &&
       cards.length === 0 &&
       !interrupted &&
       !connectionLost,
@@ -392,7 +395,14 @@ export function Mirror({ connection }: { connection: MirrorConnection }) {
             )}
           </p>
         </header>
-        {fresh && state && <AmbientModules state={state} now={now} />}
+        {fresh && state && (
+          // Minuteurs, réveil et rappels au-dessus des informations permanentes.
+          <div className="mirror-top-info">
+            <AlarmBand alarms={state.alarms} now={now} />
+            <NowPlaying player={player} context={playerContext} />
+            <AmbientModules state={state} now={now} />
+          </div>
+        )}
       </div>
 
       {/* Monté tant qu’il est activé ou encore visible : la sortie se joue jusqu’au bout. */}
@@ -407,6 +417,7 @@ export function Mirror({ connection }: { connection: MirrorConnection }) {
           onSceneChange={setScreensaverScene}
         />
       )}
+      {fresh && <AlarmRinging alarms={state?.alarms} muted={phase !== 'idle'} />}
       <div className="mirror-orb-anchor" data-testid="mirror-orb" />
       <Orb
         fullscreen
@@ -570,7 +581,8 @@ function cardKicker(card: DisplayCard): string {
     : label;
 }
 
-const Card = memo(function Card({
+/** Exportée pour les tests de rendu (icônes des cartes). */
+export const Card = memo(function Card({
   card,
   secondary = false,
 }: {
@@ -608,14 +620,24 @@ const Card = memo(function Card({
         </header>
 
         <div className="card-body">
-          {content.primaryValue && <p className="card-value">{content.primaryValue}</p>}
+          {content.primaryValue && (
+            <p className="card-value">
+              {content.cardType === 'module' && content.icon && (
+                <CardIconView name={content.icon} />
+              )}
+              {content.primaryValue}
+            </p>
+          )}
           {content.subtitle && <p className="card-subtitle">{content.subtitle}</p>}
           {content.description && <p className="card-description">{content.description}</p>}
           {content.items.length > 0 && (
             <dl className="card-items">
               {content.items.map((item, index) => (
-                <div key={`${item.label}-${index}`}>
-                  <dt>{item.label}</dt>
+                <div key={`${item.label}-${index}`} data-row={rowKind(item)}>
+                  <dt>
+                    {'icon' in item && item.icon && <CardIconView name={item.icon} />}
+                    {item.label}
+                  </dt>
                   <dd>{item.value}</dd>
                 </div>
               ))}

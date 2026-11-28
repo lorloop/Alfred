@@ -1,15 +1,19 @@
 # Home Assistant
 
-Cornelius peut allumer et éteindre les lumières et les prises de la maison, et lire les capteurs, à travers Home Assistant. Cette page explique comment le connecter, choisir les appareils autorisés, qui peut s’en servir, et ce que deviennent le jeton et les données. Elle s’adresse à la personne qui règle le miroir pour la maison.
+Cornelius peut allumer et éteindre les lumières et les prises de la maison, activer des modes, lancer des scripts et des scènes, et lire les capteurs, à travers Home Assistant. Cette page explique comment le connecter, choisir les appareils autorisés, qui peut s’en servir, et ce que deviennent le jeton et les données. Elle s’adresse à la personne qui règle le miroir pour la maison.
 
 ## Ce que fait le connecteur
 
-Home Assistant est un logiciel de domotique installé à part. Cornelius s’y connecte directement : aucun module complémentaire, blueprint ni intégration n’est à installer dans Home Assistant.
+Home Assistant est un logiciel de domotique installé à part. Cornelius s’y connecte directement : aucun module complémentaire, blueprint ni intégration n’est à installer dans Home Assistant. Cornelius peut aussi tourner lui-même sur la box, comme add-on (voir [Installer dans Home Assistant](../installation/home-assistant.md)) : la connexion décrite ici reste la même.
 
-- **Lumières et prises** (`light.*` et `switch.*`) : allumer, éteindre, lire l’état, et régler la luminosité des lumières qui le permettent (de 1 à 100 %).
-- **Capteurs**, en lecture seule : capteurs et détecteurs, minuteries, dates et heures, nombres, interrupteurs virtuels, listes de choix, compteurs, thermostats, volets et serrures. Un capteur n’est jamais commandé : Cornelius peut dire si une serrure est fermée, pas l’ouvrir.
+- **Lumières et prises** (`light.*` et `switch.*`) : allumer, éteindre, lire l’état, et régler la luminosité des lumières qui le permettent (de 1 à 100 %), leur couleur (« mets le bureau en violet ») et leur blanc (« blanc chaud », de 1500 à 9000 K, ramené à la plage de l’ampoule). La couleur n’est confirmée que si Home Assistant la relit (à pleine intensité : une teinte sombre comme [128, 0, 128] est comparée à [255, 0, 255], et à une marge près, l’ampoule l’arrondissant à sa teinte).
+- **Modes et ventilateurs** (`input_boolean.*`, `fan.*`) : activer, désactiver, lire l’état (« passe en mode nuit »).
+- **Scripts et scènes** (`script.*`, `scene.*`) : lancer ou arrêter un script, activer une scène (une scène ne s’éteint pas). Leur lancement est confirmé par la mise à jour de leur état dans Home Assistant : un script court repasse aussitôt à « off », l’état d’une scène est l’heure de sa dernière activation. C’est un compromis : pour un script ou une scène, toute mise à jour de l’état pendant les 3 secondes d’attente vaut confirmation, même si elle ne vient pas de la commande, et l’arrêt d’un script déjà arrêté est confirmé aussitôt, sans que rien n’ait changé.
+- **Capteurs**, en lecture seule : capteurs et détecteurs, minuteries, dates et heures, nombres, listes de choix, compteurs, thermostats, volets et serrures. Un capteur n’est jamais commandé : Cornelius peut dire si une serrure est fermée, pas l’ouvrir.
 
-Dans Home Assistant, un « switch » peut piloter autre chose qu’une prise. Ne cochez que les appareils que Cornelius doit vraiment commander.
+Un appareil ajouté ensuite dans Home Assistant apparaît tout seul dans la liste, marqué **Nouveau**, avec un compteur au-dessus de la liste, jusqu’au prochain enregistrement de la sélection. Seul ce choix des appareils vaut examen : changer les autorisations ou reconnecter la même adresse ne fait pas disparaître le repère, et les nouveaux appareils restent affichés avec « Afficher uniquement la sélection ». Un appareil déjà coché n’est jamais nouveau. Il n’est jamais utilisable avant d’être coché. Le journal note une fois chaque nouvel appareil, « Nouvel appareil Home Assistant à cocher », y compris ceux ajoutés pendant une coupure ou un arrêt de Cornelius.
+
+Dans Home Assistant, un « switch » peut piloter autre chose qu’une prise, et un script peut faire n’importe quoi. Ne cochez que les appareils et scripts que Cornelius doit vraiment commander.
 
 La configuration est commune au foyer. La carte **Home Assistant** se trouve dans la rubrique **Modules**, groupe « Maison ». Elle s’affiche quand **Sources de** vaut « Tout le monde » ou « Le foyer ».
 
@@ -38,18 +42,19 @@ Pour s’y retrouver :
 
 La sélection est limitée à 100 appareils, capteurs compris.
 
-**Reprendre la sélection Assist** coche les appareils que vous exposez déjà à Assist, l’assistant vocal de Home Assistant. Il faut un jeton d’un compte administrateur Home Assistant. Cette reprise prépare seulement les cases : vérifiez-les, puis enregistrez. Elle ne modifie rien dans Home Assistant, et elle ne suit pas les changements faits ensuite dans Assist : relancez-la si besoin. Au-delà de 100 appareils exposés, seuls les 100 premiers sont cochés et un message le signale.
+**Reprendre la sélection Assist** coche les appareils que vous exposez déjà à Assist, l’assistant vocal de Home Assistant. Il faut un jeton d’un compte administrateur Home Assistant. Home Assistant expose par défaut les lumières, prises, ventilateurs, scènes, thermostats et volets : les ventilateurs et les scènes sont donc précochés, comme les lumières. Les scripts et les modes (`input_boolean`) ne le sont que s’ils sont exposés explicitement. Cette reprise prépare seulement les cases : vérifiez-les, puis enregistrez. Elle ne modifie rien dans Home Assistant, et elle ne suit pas les changements faits ensuite dans Assist : relancez-la si besoin. Au-delà de 100 appareils exposés, seuls les 100 premiers sont cochés et un message le signale.
 
 Les autres noms (alias) définis dans Home Assistant sont lus automatiquement et suivis quand ils changent. Ils apparaissent sous chaque appareil (« Autres noms ») et aident Cornelius à comprendre « la lampe du salon ». Un alias ne donne jamais accès à un appareil non coché.
 
-Les boutons **Allumer** et **Éteindre** de la liste servent à tester. Ils fonctionnent pour toutes les lumières et prises, même non cochées, et ne changent pas les autorisations de Cornelius.
+Les boutons de la liste (**Allumer** et **Éteindre**, **Activer** et **Désactiver**, **Lancer** et **Arrêter**) servent à tester. Ils fonctionnent pour tous les appareils commandables, même non cochés, et ne changent pas les autorisations de Cornelius. Attention : pour un script, le bouton **Lancer** l’exécute vraiment, et un script peut faire n’importe quoi dans la maison ; l’administration étant protégée par son mot de passe, seul l’administrateur peut l’utiliser.
 
 ## Autoriser Cornelius
 
-Deux interrupteurs règlent l’accès :
+Trois interrupteurs règlent l’accès :
 
-- **Autoriser Cornelius à utiliser la sélection** : Cornelius allume ou éteint les lumières et prises cochées, et lit les capteurs cochés. Sans cette autorisation, il n’utilise pas Home Assistant.
+- **Autoriser Cornelius à utiliser la sélection** : Cornelius commande les appareils cochés (lumières, prises, modes, ventilateurs, scripts et scènes) et lit les capteurs cochés. Sans cette autorisation, il n’utilise pas Home Assistant.
 - **Réserver aux personnes reconnues** (désactivé par défaut) : voir la section suivante.
+- **Régler les thermostats** (désactivé par défaut) : Cornelius peut changer la consigne des thermostats cochés (« mets le bureau à 20 degrés »). La valeur est ramenée à la plage (`min_temp`, `max_temp`) et au pas (`target_temp_step`, 0,5 °C sinon) du thermostat, puis confirmée par relecture. Un thermostat arrêté n’est pas rallumé, et le mode (chauffage, arrêt) n’est jamais changé. Désactivé, les thermostats cochés sont seulement lus. Les bornes de 5 à 35 de l’outil sont des degrés Celsius : une installation Home Assistant réglée en °F n’est pas prise en charge. Un thermostat réglé par une plage (minimum et maximum, `target_temp_low` et `target_temp_high`) est refusé avec un message clair. Sans pas annoncé par le thermostat, la consigne est arrondie au demi-degré et la valeur relue, éventuellement arrondie par le thermostat, est celle annoncée.
 
 Une modification des autorisations ou de la sélection s’applique aussi aux demandes en cours : elles sont annulées. Une commande déjà envoyée à Home Assistant ne peut pas être annulée.
 
@@ -79,7 +84,7 @@ Pour une commande, Cornelius relit l’état de l’appareil, vérifie qu’il e
 
 Pour un capteur, Cornelius relit toujours l’état actuel, jamais une valeur gardée en mémoire. Pour une minuterie, la fin d’un programme (lave-linge, lave-vaisselle…) ou une date, le serveur calcule lui-même l’heure de fin et le temps restant. Un capteur « indisponible » ou « inconnu » est signalé comme tel.
 
-Cornelius ne peut utiliser que les deux actions marche et arrêt, et la luminosité. Aucune autre commande, adresse ou donnée ne peut lui être dictée par la conversation.
+Cornelius ne peut utiliser que les actions marche et arrêt (activer et désactiver un mode, lancer et arrêter un script, activer une scène), la luminosité, la couleur et le blanc, et, si **Régler les thermostats** est activé, la consigne de température. Aucune autre commande, adresse ou donnée ne peut lui être dictée par la conversation.
 
 ## Connexion et coupures
 
@@ -93,7 +98,7 @@ En cas de coupure, Cornelius se reconnecte seul, en espaçant les essais de 1 à
 - Il n’est jamais renvoyé au navigateur, à la conversation ni au journal. Le champ **Jeton longue durée** affiche seulement « Jeton enregistré (masqué) ».
 - Laissez le champ vide pour garder le jeton enregistré. Ce n’est possible qu’à la même adresse : une nouvelle adresse demande un nouveau jeton.
 - Changer d’adresse ou de jeton vide la sélection et retire l’autorisation de Cornelius, jusqu’à un nouvel enregistrement.
-- **Supprimer la connexion** efface le jeton, la sélection et l’autorisation. Le réglage **Réserver aux personnes reconnues** est conservé. Révoquez aussi le jeton dans Home Assistant pour l’invalider.
+- **Supprimer la connexion** efface le jeton, la sélection et l’autorisation. Les réglages **Réserver aux personnes reconnues** et **Régler les thermostats** sont conservés. Révoquez aussi le jeton dans Home Assistant pour l’invalider.
 - Le jeton garde les droits du compte Home Assistant qui l’a créé. C’est Cornelius qui limite ce que la conversation peut faire, pas le jeton.
 - Cornelius refuse les redirections vers une autre adresse. Les réglages de Home Assistant ne sont accessibles que depuis l’administration.
 - La base et ses copies ne sont lisibles que par le compte système qui fait tourner Cornelius (fichiers en `0600`, dossier `data/` en `0700`). Une sauvegarde de `data/` contient le jeton : gardez-la à l’abri comme un mot de passe.
@@ -115,11 +120,40 @@ Ce que ce compte limite : sans droits d’administrateur, le jeton ne donne pas 
 2. Collez-le dans **Jeton longue durée** et cliquez sur **Connecter Home Assistant**, puis recochez la sélection et l’autorisation.
 3. Dans Home Assistant, supprimez l’ancien jeton : c’est ce qui l’invalide, y compris dans les copies et sauvegardes qui le contiennent encore.
 
+## Démarrer Cornelius depuis Home Assistant
+
+Une automatisation Home Assistant peut ouvrir une conversation sur le miroir, au geste d’une baguette, à l’appui d’un bouton ou à tout autre événement. L’effet est celui du bouton **Démarrer** de l’administration.
+
+1. **Le jeton est facultatif.** Sans jeton, toute machine du réseau local peut appeler la route (sauf un navigateur : voir plus bas). Pour la protéger, choisissez un jeton long et aléatoire (32 caractères ou plus) dans **Clés et accès → Clés et jetons → Jeton de déclenchement**, ou écrivez `CORNELIUS_TRIGGER_TOKEN=…` dans `.env` puis redémarrez. Les appels doivent alors l’envoyer.
+2. Dans Home Assistant, ajoutez une commande REST à `configuration.yaml` :
+
+   ```yaml
+   rest_command:
+     cornelius_start:
+       url: "https://192.168.1.20:3443/api/trigger/start"
+       method: post
+       verify_ssl: false
+   ```
+
+   Avec un jeton, ajoutez `headers: { authorization: !secret cornelius_trigger }`, et dans `secrets.yaml` : `cornelius_trigger: "Bearer votre-jeton"`. Remplacez l’adresse par celle du miroir. `verify_ssl: false` est nécessaire avec le certificat créé par Cornelius. Quand Cornelius tourne dans l’application Home Assistant, sur le même appareil, `http://127.0.0.1:3000/api/trigger/start` convient aussi.
+
+3. Dans l’automatisation de la baguette, appelez l’action `rest_command.cornelius_start`.
+
+La réponse est un objet JSON : `started` (vrai si la conversation s’ouvre ou est déjà ouverte), `phase` (état de la session) et `reason` (pourquoi rien ne s’est ouvert, sinon `null`).
+
+Les conditions du bouton **Démarrer** s’appliquent :
+
+- Le miroir doit être ouvert, et la voix activée dessus (**Activer la voix**).
+- Dans les modes avec caméra (1 à 3), une personne doit être visible devant le miroir ; dans le mode 3, elle doit le regarder. Le mode 4 (mot d’appel, caméra éteinte) n’a pas cette condition.
+- Le mode vie privée et l’option **Personnes reconnues** restent appliqués.
+
+La route n’accepte que le réseau local et limite les appels à 30 par minute. Avec un jeton, un jeton absent ou faux est refusé (`401`). Sans jeton, un appel venant d’un navigateur (en-tête `Origin`) est refusé (`403`), pour qu’une page web visitée ne puisse pas ouvrir une conversation à votre insu ; Home Assistant n’envoie pas cet en-tête. Le jeton n’est jamais écrit au journal.
+
 ## Limites
 
-- Ne sont pas pris en charge : la couleur des lumières, les scènes, la commande des volets, des serrures et des thermostats, et des droits différents selon la personne.
+- Ne sont pas pris en charge : la commande des volets et des serrures, le mode des thermostats (chauffage, arrêt) et leur plage (minimum et maximum), et des droits différents selon la personne.
 - Une intégration Home Assistant qui dépend d’un service en ligne en dépend toujours.
-- Les commandes réelles peuvent varier selon la version de Home Assistant et l’intégration de chaque appareil. Essayez-les avec les boutons **Allumer** et **Éteindre** avant de les confier à Cornelius.
+- Les commandes réelles peuvent varier selon la version de Home Assistant et l’intégration de chaque appareil. Essayez-les avec les boutons de la liste avant de les confier à Cornelius.
 
 ## Voir aussi
 

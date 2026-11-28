@@ -44,6 +44,8 @@ export async function fakeHomeAssistant() {
     aliasBatchDenied: false,
     malformed: false,
     holdRead: false,
+    /** Thermostat qui arrondit lui-même la consigne au degré, sans annoncer son pas. */
+    climateWholeDegrees: false,
   };
   let releaseRead: (() => void) | undefined;
   const server = createServer(async (req, res) => {
@@ -70,10 +72,34 @@ export async function fakeHomeAssistant() {
       const entity = states.get(String(body.entity_id));
       if (options.apply && entity && options.serviceStatus === 200) {
         const apply = () => {
-          entity.state = path.endsWith('/turn_on') ? 'on' : 'off';
+          const climate = path.endsWith('/climate/set_temperature');
+          // Une scène garde l’heure d’activation ; un script court se termine aussitôt.
+          if (path.startsWith('/api/services/scene/')) entity.state = new Date().toISOString();
+          else if (path.startsWith('/api/services/script/')) entity.state = 'off';
+          else if (climate)
+            (entity.attributes as Record<string, unknown>).temperature = options.climateWholeDegrees
+              ? Math.round(body.temperature as number)
+              : body.temperature;
+          else entity.state = path.endsWith('/turn_on') ? 'on' : 'off';
           entity.last_updated = new Date().toISOString();
+          const attributes = entity.attributes as Record<string, unknown>;
           if (typeof body.brightness_pct === 'number')
-            entity.attributes.brightness = Math.round((body.brightness_pct / 100) * 255);
+            attributes.brightness = Math.round((body.brightness_pct / 100) * 255);
+          // Comme une ampoule réelle : la couleur est relue à pleine intensité (canal le plus
+          // fort à 255) et un peu arrondie par sa teinte.
+          if (Array.isArray(body.rgb_color)) {
+            const rgb = body.rgb_color as number[];
+            const max = Math.max(...rgb) || 1;
+            attributes.rgb_color = rgb.map((value) => {
+              const channel = Math.round((value * 255) / max);
+              return Math.min(255, Math.max(0, channel + (channel > 127 ? -3 : 2)));
+            });
+            attributes.color_mode = 'hs';
+          }
+          if (typeof body.color_temp_kelvin === 'number') {
+            attributes.color_temp_kelvin = body.color_temp_kelvin;
+            attributes.color_mode = 'color_temp';
+          }
           emit(entity);
         };
         if (options.applyDelayMs > 0) setTimeout(apply, options.applyDelayMs);

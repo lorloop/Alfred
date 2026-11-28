@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { SatelliteGestureSettings } from './SatelliteGestureSettings';
 import { KeyRound, MicOff, TriangleAlert } from 'lucide-react';
 import type { NetworkStatus, Profile } from '../../../shared/types';
 import {
@@ -19,6 +20,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui
 import { Input } from '../ui/input';
 import { Label } from '../ui/label';
 import { Switch } from '../ui/switch';
+import { NativeSelect, NativeSelectOption } from '../ui/native-select';
 
 /** Jeton tout juste créé : montré une seule fois, avec ce qu’il faut saisir dans le satellite. */
 interface Issued {
@@ -89,7 +91,7 @@ export function Satellites({
               <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
               <span>
                 L’accès depuis le réseau local est désactivé : un satellite ne peut pas se
-                connecter. Voir la carte « Accès depuis le réseau local » dans Mise en route.
+                connecter. Voir la carte « Accès depuis le réseau local » dans Clés et accès.
               </span>
             </p>
           )}
@@ -235,6 +237,9 @@ function SatelliteCard({
   const [name, setName] = useState(satellite.name);
   const [profileId, setProfileId] = useState(satellite.profileId ?? '');
   const [confirming, setConfirming] = useState<'token' | 'remove' | null>(null);
+  // Les deux boutons cèdent leur place à la confirmation : chaque ref rend le focus au sien.
+  const tokenButton = useRef<HTMLButtonElement>(null);
+  const removeButton = useRef<HTMLButtonElement>(null);
   const changed = name.trim() !== satellite.name || profileId !== (satellite.profileId ?? '');
   const id = 'satellite-' + satellite.id;
   const save = async () => {
@@ -319,10 +324,12 @@ function SatelliteCard({
           )}
         </form>
         <SatelliteSettingsPanel satellite={satellite} run={run} />
+        <SatelliteGestureSettings id={satellite.id} run={run} />
         {confirming === 'token' ? (
           <ConfirmAction
             message={`Créer un nouveau jeton pour « ${satellite.name} » ? L’ancien cesse aussitôt de fonctionner : il faudra saisir le nouveau dans le satellite.`}
             confirmLabel="Nouveau jeton"
+            returnFocusTo={tokenButton}
             onCancel={() => setConfirming(null)}
             onConfirm={() => {
               setConfirming(null);
@@ -339,6 +346,7 @@ function SatelliteCard({
           <ConfirmAction
             message={`Retirer « ${satellite.name} » ? Il est déconnecté et son jeton ne fonctionne plus.`}
             confirmLabel="Retirer"
+            returnFocusTo={removeButton}
             onCancel={() => setConfirming(null)}
             onConfirm={() => {
               setConfirming(null);
@@ -349,10 +357,20 @@ function SatelliteCard({
           />
         ) : (
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="outline" onClick={() => setConfirming('token')}>
+            <Button
+              ref={tokenButton}
+              size="sm"
+              variant="outline"
+              onClick={() => setConfirming('token')}
+            >
               Nouveau jeton
             </Button>
-            <Button size="sm" variant="outline" onClick={() => setConfirming('remove')}>
+            <Button
+              ref={removeButton}
+              size="sm"
+              variant="outline"
+              onClick={() => setConfirming('remove')}
+            >
               Retirer
             </Button>
           </div>
@@ -369,22 +387,33 @@ function SatelliteCard({
 function SatelliteSettingsPanel({ satellite, run }: { satellite: SatelliteView; run: RunAction }) {
   const id = 'satellite-' + satellite.id;
   const [volume, setVolume] = useState(Math.round(satellite.volume / 10));
+  // Volume changé à la voix (« parle moins fort ») : la fiche suit la liste rechargée, sauf
+  // pendant un réglage au curseur pas encore enregistré.
+  const savedVolume = Math.round(satellite.volume / 10);
   const [brightness, setBrightness] = useState(satellite.ledBrightness);
   const [color, setColor] = useState(satellite.ledColor);
   const [nightLight, setNightLight] = useState(satellite.nightLight);
   const [attentive, setAttentive] = useState(satellite.attentive);
+  const [silence, setSilence] = useState(
+    satellite.silenceCloseMs === null ? 'household' : String(satellite.silenceCloseMs),
+  );
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   useEffect(() => {
     const pending = timers.current;
     return () => pending.forEach((timer) => clearTimeout(timer));
   }, []);
+  useEffect(() => {
+    if (!timers.current.has('volume')) setVolume(savedVolume);
+  }, [savedVolume]);
   const save = (key: string, label: string, patch: Partial<SatelliteSettings>, delayMs = 0) => {
     clearTimeout(timers.current.get(key));
-    const send = () =>
+    const send = () => {
+      timers.current.delete(key);
       void run(label, () => api.updateSatellite(satellite.id, patch), {
         key: id + '-' + key,
         payload: patch,
       });
+    };
     if (delayMs === 0) send();
     else timers.current.set(key, setTimeout(send, delayMs));
   };
@@ -532,6 +561,41 @@ function SatelliteSettingsPanel({ satellite, run }: { satellite: SatelliteView; 
               : 'Ne s’applique qu’à un satellite qui annule l’écho de son haut-parleur.'}
         </p>
       </div>
+      <Field
+        id={id + '-silence'}
+        label="Fin de parole sur ce satellite"
+        help="Délai de silence avant que la conversation se ferme. « Comme le foyer » suit Quand il écoute → Fin de parole."
+      >
+        <NativeSelect
+          id={id + '-silence'}
+          value={silence}
+          onChange={(event) => {
+            const value = event.target.value;
+            setSilence(value);
+            const silenceCloseMs = value === 'household' ? null : Number(value);
+            save(
+              'silence',
+              silenceCloseMs === null
+                ? 'Fin de parole : comme le foyer.'
+                : 'Fin de parole : après ' + silenceCloseMs / 1000 + ' s de silence.',
+              { silenceCloseMs },
+            );
+          }}
+        >
+          <NativeSelectOption value="household">Comme le foyer</NativeSelectOption>
+          {[5000, 10_000, 20_000, 30_000, 60_000].map((ms) => (
+            <NativeSelectOption key={ms} value={String(ms)}>
+              {ms / 1000} s
+            </NativeSelectOption>
+          ))}
+          {satellite.silenceCloseMs !== null &&
+            ![5000, 10_000, 20_000, 30_000, 60_000].includes(satellite.silenceCloseMs) && (
+              <NativeSelectOption value={String(satellite.silenceCloseMs)}>
+                {satellite.silenceCloseMs / 1000} s
+              </NativeSelectOption>
+            )}
+        </NativeSelect>
+      </Field>
     </div>
   );
 }
@@ -557,7 +621,7 @@ function PendingSatellites({
       </CardHeader>
       <CardContent className="space-y-4 text-sm">
         {pending.map((entry) => (
-          <PendingSatellite key={entry.device} entry={entry} run={run} onChanged={onChanged} />
+          <PendingSatellite key={entry.requestId} entry={entry} run={run} onChanged={onChanged} />
         ))}
       </CardContent>
     </Card>
@@ -574,14 +638,14 @@ function PendingSatellite({
   onChanged: () => void;
 }) {
   const [name, setName] = useState('');
-  const id = 'pending-' + entry.device;
+  const id = 'pending-' + entry.requestId;
   return (
     <form
       className="space-y-3 rounded-lg border p-4"
       onSubmit={(event) => {
         event.preventDefault();
         if (!name.trim()) return;
-        void run('Satellite associé.', () => api.acceptSatellite(entry.device, name.trim()), {
+        void run('Satellite associé.', () => api.acceptSatellite(entry.requestId, name.trim()), {
           key: id + '-accept',
         }).then(onChanged);
       }}
@@ -611,7 +675,7 @@ function PendingSatellite({
           type="button"
           variant="outline"
           onClick={() =>
-            void run('Le satellite clignote.', () => api.identifySatellite(entry.device), {
+            void run('Le satellite clignote.', () => api.identifySatellite(entry.requestId), {
               key: id + '-identify',
             })
           }
@@ -622,7 +686,7 @@ function PendingSatellite({
           type="button"
           variant="ghost"
           onClick={() =>
-            void run('Association refusée.', () => api.rejectSatellite(entry.device), {
+            void run('Association refusée.', () => api.rejectSatellite(entry.requestId), {
               key: id + '-reject',
             }).then(onChanged)
           }

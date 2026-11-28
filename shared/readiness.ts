@@ -111,9 +111,12 @@ export function readinessChecklist(input: ReadinessInput): ReadinessItem[] {
           title: keyTitle(state),
           detail:
             state.voiceProvider === 'local'
-              ? 'Sans lui, Cornelius ne peut pas parler. Renseignez l’adresse et le modèle du LLM dans Voix de Cornelius → Cerveau local.'
-              : 'Sans elle, Cornelius ne peut pas parler. Collez-la plus bas, dans « Clés et jetons » : elle compte tout de suite.',
-          action: { kind: 'doc', path: 'docs/installation/premier-demarrage.md' },
+              ? 'Sans lui, Cornelius ne peut pas parler. Renseignez l’adresse et le modèle du LLM dans Voix et modèles → Cerveau local.'
+              : 'Sans elle, Cornelius ne peut pas parler. Collez-la dans « Clés et accès », carte « Clés et jetons » : elle compte tout de suite.',
+          action: {
+            kind: 'section',
+            section: state.voiceProvider === 'local' ? 'assistant' : 'access',
+          },
         },
     perceptionItem(perception, camera),
     cameraItem(devices, perception, camera),
@@ -128,7 +131,7 @@ export function readinessChecklist(input: ReadinessInput): ReadinessItem[] {
           id: 'mirror',
           status: 'todo',
           title: 'Miroir ouvert',
-          detail: 'Ouvrez la page du miroir dans un navigateur, sur l’écran du miroir.',
+          detail: 'Ouvrez la page du miroir dans un navigateur, sur l’écran qui sert de miroir.',
           action: { kind: 'mirror' },
         },
     !state.browserConnected
@@ -162,7 +165,8 @@ export function readinessChecklist(input: ReadinessInput): ReadinessItem[] {
           status: 'todo',
           title: 'Mot de passe administrateur',
           detail:
-            'Le mot de passe de départ est encore utilisé. Changez-le plus bas, dans la carte « Mot de passe administrateur ».',
+            'Le mot de passe de départ est encore utilisé. Changez-le dans « Clés et accès », carte « Mot de passe administrateur ».',
+          action: { kind: 'section', section: 'access' },
         }
       : {
           id: 'admin-password',
@@ -353,8 +357,10 @@ export function mirrorBlocker(
   if (!connection.fresh)
     return { id: 'connection', reason: 'Connexion au serveur interrompue, reconnexion en cours.' };
   if (['connecting', 'ready', 'closing'].includes(state.session.phase)) return null;
-  // Clé ou cerveau local du fournisseur choisi ; openaiKey seul pour un ancien serveur.
-  if ((state.setup?.voiceKey ?? state.setup?.openaiKey) === false)
+  // Le miroir suit la clé du fournisseur vocal choisi (Mistral ou OpenAI) ou le cerveau local,
+  // comme la liste de préparation et l’administration : `voiceKey` d’abord, `openaiKey` en repli.
+  // Un serveur qui ne diffuse pas encore sa configuration (`setup` absent) ne bloque pas à tort.
+  if (state.setup && !(state.setup.voiceKey ?? state.setup.openaiKey ?? false))
     return {
       id: 'openai-key',
       reason: 'Cornelius n’est pas encore configuré : ouvrez l’administration sur cet ordinateur.',
@@ -446,7 +452,7 @@ export function adminBlockers(
   if (!(state.setup?.voiceKey ?? state.setup?.openaiKey ?? devices?.apiConfigured ?? false))
     add(
       'openai-key',
-      'Clé du fournisseur vocal absente : ajoutez-la dans Mise en route, carte « Clés et jetons ».',
+      'Clé du fournisseur vocal absente : ajoutez-la dans Clés et accès, carte « Clés et jetons ».',
     );
   if (state.openaiBlocked)
     add('openai-blocked', 'Autorisez les services IA pour permettre la conversation.');

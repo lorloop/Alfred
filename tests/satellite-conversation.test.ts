@@ -131,6 +131,11 @@ test('satellite : session Live sur WebSocket, voix seule, sans navigateur ni cam
   assert.equal(f.controller.snapshot().state.activeProfile, null);
   f.advance(6000);
   assert.equal(f.controller.sessionState().phase, 'ready');
+  // Le miroir est rechargé ou ouvert dans un autre onglet : la conversation du bureau continue.
+  f.controller.setBrowserAudioReady(true);
+  f.controller.setBrowserAudioReady(false);
+  assert.equal(f.controller.sessionState().phase, 'ready');
+  assert.deepEqual(f.controller.sessionState().satellite, bureau);
 });
 
 test('satellite : son relayé, semi-duplex pendant que Cornelius parle', (t) => {
@@ -166,6 +171,47 @@ test('satellite : son relayé, semi-duplex pendant que Cornelius parle', (t) => 
   assert.equal(f.audio.at(-1)!.readInt16LE(0), -3000);
 });
 
+test('satellite : « parle moins fort » règle le volume de ce satellite', async (t) => {
+  const f = fixture(t);
+  const calls: [string, unknown][] = [];
+  f.live.attachSatelliteVolume((id, args) => {
+    calls.push([id, args]);
+    return {
+      schemaVersion: 1,
+      status: 'succeeded',
+      result: { level: 5 },
+      snapshotId: null,
+      actionRunId: null,
+      summary: 'Volume réglé à 5 sur 10.',
+      error: null,
+    };
+  });
+  f.controller.satelliteWake(bureau);
+  f.emit({ type: 'session.started', event_id: 'e1', session: { id: 'live_sat' } });
+  f.emit({
+    type: 'response.event',
+    delegation_id: 'volume',
+    event: {
+      type: 'response.output_item.done',
+      item: {
+        type: 'function_call',
+        call_id: 'volume-call',
+        name: 'satellite__volume',
+        arguments: JSON.stringify({ level: null, change: 'quieter' }),
+      },
+    },
+  });
+  await Promise.resolve();
+  assert.deepEqual(calls, [[bureau.id, { level: null, change: 'quieter' }]]);
+  assert.ok(
+    f.sent.some(
+      (event) =>
+        event.type === 'response.item.create' &&
+        JSON.stringify(event).includes('Volume réglé à 5 sur 10.'),
+    ),
+  );
+});
+
 test('satellite : fin sur silence, clôture confirmée, puis retour à la veille', (t) => {
   const f = fixture(t);
   f.controller.satelliteWake(bureau);
@@ -180,6 +226,25 @@ test('satellite : fin sur silence, clôture confirmée, puis retour à la veille
     ['idle', null],
   );
   assert.equal(f.controller.isWakeListening(), true);
+});
+
+test('satellite : sa propre fin de parole remplace celle du foyer, le temps de sa conversation', (t) => {
+  const f = fixture(t);
+  f.controller.satelliteWake({ ...bureau, silenceCloseMs: 5000 });
+  f.emit({ type: 'session.started', event_id: 'e1', session: { id: 'live_sat' } });
+  f.advance(4000);
+  assert.equal(f.controller.sessionState().phase, 'ready');
+  f.advance(2000);
+  assert.deepEqual(
+    [f.controller.sessionState().phase, f.controller.sessionState().reason],
+    ['closing', 'Fin de conversation après silence.'],
+  );
+  f.emit({ type: 'session.closed', event_id: 'e2', usage: {} });
+  // Sans réglage propre, la conversation suivante suit de nouveau le foyer (20 s).
+  f.controller.satelliteWake({ ...bureau, silenceCloseMs: null });
+  f.emit({ type: 'session.started', event_id: 'e3', session: { id: 'live_sat_2' } });
+  f.advance(6000);
+  assert.equal(f.controller.sessionState().phase, 'ready');
 });
 
 test('satellite : réservé aux membres, déconnexion pendant la conversation', (t) => {
@@ -200,6 +265,7 @@ test('satellite : réservé aux membres, déconnexion pendant la conversation', 
 
 class FakeSocket extends EventEmitter {
   readyState = 1;
+  bufferedAmount = 0;
   sent: (string | Buffer)[] = [];
   send(value: string | Buffer) {
     this.sent.push(value);
@@ -295,7 +361,11 @@ test('concentrateur : son d’avant le mot rejoué, voix vers le satellite, dét
   hub.connect(other as unknown as WebSocket, store.create('Cuisine').satellite);
   other.receive({ type: 'hello', protocol: 1, firmware: '0.1.0' });
   assert.deepEqual(other.messages().at(-1), { type: 'listen', enabled: false });
-  socket.close();
+  // Un satellite qui ne lit plus la voix est coupé au lieu d’accumuler le son en mémoire.
+  socket.bufferedAmount = 300_000;
+  f.emit(delta(tone(8000)));
+  assert.equal(socket.sent.filter(Buffer.isBuffer).length, 1);
+  assert.equal(socket.readyState, 3);
   assert.equal(f.controller.sessionState().reason, 'Satellite déconnecté.');
 });
 

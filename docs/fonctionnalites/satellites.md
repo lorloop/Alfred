@@ -10,7 +10,7 @@ Un satellite est un petit boîtier avec un micro, un haut-parleur et un anneau l
 - **Une seule conversation à la fois** dans la maison : sur le miroir ou sur un satellite. Un satellite qui entend « Cornelius » pendant ce temps clignote en ambre.
 - Quand le miroir et un satellite entendent le même « Cornelius », l’appareil qui l’a le mieux entendu répond.
 - Pendant la conversation d’un satellite, le miroir reste au repos et affiche « Conversation en cours : » suivi du nom de la pièce.
-- La conversation se termine après un silence (réglage **Fin de parole** de **Quand il écoute**, 20 secondes par défaut).
+- La conversation se termine après un silence (réglage **Fin de parole** de **Quand il écoute**, 20 secondes par défaut, ou le délai propre au satellite réglé sur sa fiche). Le délai est pris à l’ouverture de la conversation : un changement fait pendant une conversation vaut pour la suivante.
 
 Matériel pris en charge : la carte **Waveshare ESP32-S3-AUDIO-Board**, avec le firmware **cornelius-satellite** (dépôt séparé, à compiler et flasher une fois avec ESP-IDF ; voir son README).
 
@@ -19,7 +19,7 @@ Matériel pris en charge : la carte **Waveshare ESP32-S3-AUDIO-Board**, avec le 
 - Le mot d’appel « Cornelius » doit être activé : **Quand il écoute → Ce qui l’ouvre → « Cornelius »** (voir [Le mot d’appel](mot-d-appel.md)).
 - L’accès depuis le réseau local doit être activé (il l’est par défaut, voir [Accès depuis le réseau local](../utilisation/reseau-local.md)).
 - Le satellite rejoint un Wi-Fi en **2,4 GHz**, sur le même réseau que l’ordinateur de Cornelius.
-- Le pare-feu de l’ordinateur doit laisser entrer le port `3443` (TCP) et l’annonce du réseau local (mDNS, port `5353` en UDP) pour Node.js.
+- Le pare-feu de l’ordinateur doit laisser entrer le port `3443` (TCP) et l’annonce du réseau local (mDNS, port `5353` en UDP) pour Node.js. Rien n’est à ouvrir avec l’[application Home Assistant](../installation/home-assistant.md#les-satellites).
 
 ## Installer un satellite
 
@@ -65,9 +65,14 @@ Chaque satellite a sa fiche dans **Administration → Satellites audio**, avec s
 | rouge | micro coupé |
 | rouge qui clignote | remise à zéro |
 
+## Le volume à la voix
+
+Pendant une conversation sur un satellite, « parle plus fort », « moins fort » ou « mets le volume à 5 » règle son haut-parleur (outil `satellite__volume`, de 0 à 10, deux crans pour plus fort ou moins fort). Le réglage est enregistré comme depuis l’administration, envoyé aussitôt au satellite et repris par sa fiche dans l’administration. Il n’existe pas sur le miroir. Le satellite joue ses sonneries (réveils, minuteurs, rappels) au même volume : à 0, elles sont muettes aussi, et Cornelius le rappelle quand on lui demande le volume 0.
+
 ## Le bouton BOOT
 
-- **Appui bref** : coupe ou rouvre le micro. Micro coupé, le satellite n’envoie plus aucun son, même après un redémarrage. Appuyez de nouveau pour le rouvrir.
+- **Appui bref pendant une conversation** (l’anneau allumé) : ferme la conversation tout de suite, sans attendre le silence. Demande un firmware qui envoie `session` / `end` ; un firmware plus ancien coupe le micro à la place.
+- **Appui bref** en veille : coupe ou rouvre le micro. Micro coupé, le satellite n’envoie plus aucun son, même après un redémarrage. Appuyez de nouveau pour le rouvrir.
 - **Tenu 5 secondes** : remise à zéro. Le satellite oublie le Wi-Fi, son accès et ses réglages, puis repart de l’étape 1 de l’installation.
 
 N’appuyez pas sur **RST** en tenant **BOOT** : la carte passerait en mode de programmation (un appui sur **RST** seul la fait repartir).
@@ -95,6 +100,7 @@ Le journal de Cornelius (rubrique **Journal**) note la connexion de chaque satel
 ## Voir aussi
 
 - [Le protocole des satellites](../developpement/satellites-protocole.md)
+- [Le satellite Android](satellite-android.md)
 - [Le mot d’appel](mot-d-appel.md)
 - [Ouverture et présence](ouverture-et-presence.md)
 - [Accès depuis le réseau local](../utilisation/reseau-local.md)

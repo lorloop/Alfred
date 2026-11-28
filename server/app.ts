@@ -1,3 +1,9 @@
+import { validCustomProviderSettings, type MemoryFallback } from '../shared/custom-provider.js';
+import {
+  CustomProviderRepository,
+  createCompatibleMemoryExtractor,
+  withMemoryFallback,
+} from './custom-provider.js';
 import { isVoiceProvider } from '../shared/voice-provider.js';
 import { createVoiceGateway } from './voice/live-bridge.js';
 import { createMistralMemoryExtractor } from './voice/memory-extractor.js';
@@ -8,7 +14,7 @@ import { localOnlyRefusal, restrictLocalOnlyTools } from './local-ai-modules.js'
 import { isCardSettings } from '../shared/cards.js';
 import { isLiveVoice } from '../shared/voices.js';
 import { isOrbScale, ORB_SCALE_MAX, ORB_SCALE_MIN } from '../shared/display.js';
-import { AdminPassword, newPasswordError } from './admin-password.js';
+import { AdminPassword, equalSecret, newPasswordError } from './admin-password.js';
 import { SecretStore, secretValueError } from './secrets.js';
 import { TrustedDevices } from './trusted-devices.js';
 import { allowedHostname, isLoopback, isPrivateAddress, localAddresses } from './network.js';
@@ -27,7 +33,7 @@ import { PersonalMemory, type MemoryExtractor } from './memory.js';
 import { createMemoryExtractor } from './memory-extractor.js';
 import { registerMemory } from './memory-api.js';
 import { PersonalDataEraser } from './backups.js';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
@@ -50,7 +56,13 @@ import {
 import { SessionController } from './controller.js';
 import { DEFAULT_ADMIN_PASSWORD, type AppConfig } from './config.js';
 import { LiveTransport } from './live/transport.js';
-import { createLiveGateway } from './live/gateway.js';
+import { createLiveGateway, listLiveModels } from './live/gateway.js';
+import {
+  DEFAULT_LIVE_BASE_URL,
+  isDelegationModel,
+  liveBaseUrlError,
+  type LiveEndpointView,
+} from '../shared/live-endpoint.js';
 import { PerceptionBridge } from './perception.js';
 import { ModelDownloads, type ModelLauncher } from './model-downloads.js';
 import { VisionBridge } from './vision.js';
@@ -59,17 +71,30 @@ import { registerHardware } from './hardware.js';
 import { WakeArbiter } from './wake-arbiter.js';
 import { SatelliteStore } from './satellites-store.js';
 import { SatelliteHub } from './satellites.js';
+import { SatelliteGestures } from './satellite-gestures.js';
 import { registerSatellites } from './satellites-api.js';
 import { SatellitePairing } from './satellites-pairing.js';
 import { AmbientModules } from './addons/ambient.js';
 import { AddonRuntime, defaultTimeZone } from './addons/runtime.js';
-import { loadAddons } from './addons/registry.js';
+import { fileURLToPath } from 'node:url';
+import { coreVersion, loadAddons, reservedAddonIds } from './addons/registry.js';
+import { ModuleStore } from './module-store/store.js';
+import { CoreUpdater } from './core-update.js';
+import { registerModuleStore } from './module-store-api.js';
 import { createHttpClient } from './addons/http.js';
 import { ActionExecutor, actionSecrets } from './actions.js';
 import { registerAddons } from './addons-api.js';
 import { Mailer, type MailTransport } from './mail.js';
 import { registerMail } from './mail-api.js';
 import { MailRepository } from './mail-store.js';
+import { Alarms } from './alarms.js';
+import { AlarmTools } from './alarms-tools.js';
+import { setSatelliteVolume } from './satellite-volume.js';
+import { VoiceUsage, voiceUsageMeasure } from './voice-usage.js';
+import { registerAlarms } from './alarms-api.js';
+import { AlarmsRepository } from './alarms-store.js';
+import { Player } from './player.js';
+import { registerPlayer } from './player-api.js';
 import { MAIL_PASSWORD_SECRET } from '../shared/mail.js';
 import { HomeAssistant } from './home-assistant.js';
 import { HomeAssistantRepository } from './home-assistant-store.js';
@@ -79,6 +104,7 @@ import { HermesClient } from './hermes-client.js';
 import { Agents } from './agents.js';
 import { registerAgents } from './agents-api.js';
 import { ScreensaverLibrary } from './screensaver.js';
+import { GooglePhotosAlbum } from './google-photos.js';
 import { registerScreensaver } from './screensaver-api.js';
 import { ImageGeneration } from './image-generation.js';
 import { createOpenAIImageCreator, type OpenAIImageCreator } from './openai-images.js';
@@ -134,11 +160,23 @@ const nameSchema = compile<{ name: string }>({
     name: profileName,
   },
 });
-function equalSecret(input: string, expected: string): boolean {
-  return timingSafeEqual(
-    createHash('sha256').update(input).digest(),
-    createHash('sha256').update(expected).digest(),
-  );
+/** Jeton des déclencheurs externes (Home Assistant, baguette, bouton). */
+const TRIGGER_TOKEN_SECRET = 'CORNELIUS_TRIGGER_TOKEN';
+/** Routes appelées par une machine avec un jeton : ni cookie ni en-tête Origin. */
+function triggerRoute(path: string): boolean {
+  return path.startsWith('/api/trigger/');
+}
+/**
+ * Chemin tel que le routeur le comprend : sans la requête, et décodé. Le routeur décode les
+ * `%xx` avant de chercher la route (`/%61pi/state` est servi par `/api/state`) : un contrôle
+ * fait sur l'adresse brute se contourne. Null : encodage invalide.
+ */
+export function requestPath(url: string): string | null {
+  try {
+    return decodeURIComponent(url.split('?')[0]!);
+  } catch {
+    return null;
+  }
 }
 
 export async function createApp(
@@ -189,19 +227,22 @@ export async function createApp(
     logs.write('error', 'local', 'Ouverture de SQLite impossible', { error });
     throw error;
   }
+  const customProvider = new CustomProviderRepository(db);
   const profiles = new ProfileRepository(db);
   const trustedDevices = new TrustedDevices(db, now);
   const adminPassword = new AdminPassword(db, config.adminPassword, DEFAULT_ADMIN_PASSWORD, now);
   const defaultPassword = () => adminPassword.isDefault();
   if (defaultPassword())
     logs.write('warn', 'local', 'Mot de passe administrateur par défaut', {
-      conseil: 'Le changer dans l’administration, Mise en route.',
+      conseil: 'Le changer dans l’administration, Clés et accès.',
     });
   // Clés des fournisseurs et jetons des modules : administration prioritaire sur .env.
   const envSecrets: Record<string, string | undefined> = {
     OPENAI_API_KEY: config.openaiKey,
+    CUSTOM_OPENAI_API_KEY: process.env.CUSTOM_OPENAI_API_KEY,
     CORNELIUS_METEO_CONCEPT_TOKEN: config.meteoConceptToken,
     CORNELIUS_PRIM_API_KEY: config.primApiKey,
+    [TRIGGER_TOKEN_SECRET]: config.triggerToken,
   };
   const secretStore = new SecretStore(
     db,
@@ -210,6 +251,7 @@ export async function createApp(
   );
   for (const value of secretStore.values()) logs.addSecret(value);
   const openaiKey = () => secretStore.get('OPENAI_API_KEY');
+  const customKey = () => secretStore.get('CUSTOM_OPENAI_API_KEY');
   const eraser = new PersonalDataEraser(db, config.databasePath, logs);
   const preferences = new SessionPreferences(db);
   const localAI = new LocalAIStore(db);
@@ -218,7 +260,56 @@ export async function createApp(
   const addonInstances = new AddonRepository(db);
   const actionRepository = new ActionRepository(db);
   const http = createHttpClient();
-  const { addons, rejected } = await loadAddons({ logs, externalRoot: config.modulesDir ?? null });
+  // Modules installés depuis l'administration, chargés entre les livrés et le dossier local.
+  let builtinIds: ReadonlySet<string> = new Set();
+  const moduleStore = config.managedModulesDir
+    ? new ModuleStore({
+        directory: config.managedModulesDir,
+        coreVersion,
+        autoCheck: !!config.autoUpdateCheck,
+        reservedIds: () => new Set([...reservedAddonIds, ...builtinIds]),
+        logs,
+      })
+    : null;
+  const {
+    addons,
+    rejected,
+    origins: addonOrigins,
+  } = await loadAddons({
+    logs,
+    externalRoot: config.modulesDir ?? null,
+    managed: moduleStore?.plan() ?? [],
+  });
+  builtinIds = new Set(
+    [...addonOrigins].filter(([, origin]) => origin === 'builtin').map(([id]) => id),
+  );
+  moduleStore?.setLoaded({
+    loaded: new Map(
+      addons.map((addon) => [
+        addon.id,
+        { version: addon.version, origin: addonOrigins.get(addon.id)! },
+      ]),
+    ),
+    rejected,
+    local: addons
+      .filter((addon) => addonOrigins.get(addon.id) === 'local')
+      .map((addon) => ({
+        id: addon.id,
+        name: addon.display?.name ?? addon.sourceLabel,
+        version: addon.version,
+      })),
+    localDirectory:
+      config.modulesDir && addons.some((addon) => addonOrigins.get(addon.id) === 'local')
+        ? config.modulesDir
+        : null,
+  });
+  const coreUpdater = new CoreUpdater({
+    root: fileURLToPath(new URL('..', import.meta.url)),
+    version: coreVersion,
+    externallyManaged: !!config.updatesManagedExternally,
+    systemd: Boolean(process.env.INVOCATION_ID),
+    logs,
+  });
   if (rejected.length > 0)
     logs.write('warn', 'addon', 'Modules ignorés au démarrage', {
       rejected: rejected.map((item) => item.name),
@@ -228,9 +319,11 @@ export async function createApp(
   const reservedSecrets = new Set([
     'OPENAI_API_KEY',
     'MISTRAL_API_KEY',
+    'CUSTOM_OPENAI_API_KEY',
     'CORNELIUS_ADMIN_PASSWORD',
     'CORNELIUS_PERCEPTION_TOKEN',
     'CORNELIUS_IMAGE_GENERATION_TOKEN',
+    TRIGGER_TOKEN_SECRET,
     MAIL_PASSWORD_SECRET,
   ]);
   const addonSecrets = new Map(
@@ -267,12 +360,18 @@ export async function createApp(
       process.env,
     ),
   );
-  const homeAssistant = new HomeAssistant(new HomeAssistantRepository(db), http, logs);
+  const homeAssistant = new HomeAssistant(
+    new HomeAssistantRepository(db),
+    http,
+    logs,
+    undefined,
+    timeZone,
+  );
   homeAssistant.start();
   const imageGeneration = new ImageGeneration(
     db,
     true,
-    () => broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true),
+    () => broadcastDevices(),
     logs,
     now,
     // Une base en mémoire (tests) ne doit jamais purger les images du vrai miroir.
@@ -291,6 +390,25 @@ export async function createApp(
     now,
     options.mailTransport,
   );
+  const alarms = new Alarms(new AlarmsRepository(db, now), timeZone, logs, now);
+  const alarmTools = new AlarmTools(alarms, now);
+  // Lecteur audio du miroir : la page doit être là pour jouer (contrôleur créé plus bas).
+  const player = new Player({
+    logs,
+    now,
+    mirrorConnected: () => controller.isBrowserConnected(),
+    // Reprendre : le module est encore chargé et sa source encore active.
+    available: (request) =>
+      !!addonRuntime.get(request.addonId) &&
+      addonInstances
+        .listInstances()
+        .some(
+          (instance) =>
+            instance.enabled &&
+            instance.addonId === request.addonId &&
+            instance.ref === request.instanceRef,
+        ),
+  });
   const agents = new Agents(new AgentRepository(db, now), new HermesClient(http, now), now);
   const initialKey = openaiKey();
   // Cerveau local (fork Alfred) : des adresses de serveurs au lieu d’une clé.
@@ -329,17 +447,52 @@ export async function createApp(
               return createMistralVoiceAdapter(key).connect(config, emit);
             },
           })
-        : createLiveGateway(key, logs);
+        : createLiveGateway(key, logs, liveEndpoint().effectiveBaseUrl);
   };
-  const voiceMemoryExtractor = () => {
-    const key = selectedVoiceKey();
-    if (key && localVoice())
-      return createLocalMemoryExtractor(() => localAI.get(), localAI.apiKey());
+  /** Serveur Live : l’administration passe avant .env, qui passe avant OpenAI. */
+  const liveEndpoint = (): Omit<LiveEndpointView, 'models' | 'kind'> => {
+    const baseUrl = preferences.getLiveBaseUrl();
+    const envBaseUrl = config.liveBaseUrl ?? '';
+    return {
+      baseUrl,
+      envBaseUrl,
+      effectiveBaseUrl: baseUrl || envBaseUrl || DEFAULT_LIVE_BASE_URL,
+      source: baseUrl ? 'admin' : envBaseUrl ? 'env' : 'default',
+    };
+  };
+  let liveModels: string[] = [];
+  /** Le serveur Live s’est annoncé comme Localive à la dernière lecture de ses modèles. */
+  let liveIsLocalive = false;
+  /** Un modèle de délégation imposé ne vaut que pour un serveur Live personnalisé. */
+  const delegationModel = () =>
+    liveEndpoint().source === 'default' ? '' : controller.getDelegationModel();
+  if (liveEndpoint().source !== 'default')
+    logs.write('info', 'openai', 'API Live remplacée par un serveur compatible', {
+      baseUrl: liveEndpoint().effectiveBaseUrl,
+    });
+  const plainMemoryExtractor = (provider: MemoryFallback) => {
+    if (provider === 'none') return null;
+    const key = secretStore.get(provider === 'mistral' ? 'MISTRAL_API_KEY' : 'OPENAI_API_KEY');
     return !key
       ? null
-      : preferences.getVoiceProvider() === 'mistral'
+      : provider === 'mistral'
         ? createMistralMemoryExtractor(key)
         : createMemoryExtractor(key);
+  };
+  const configuredMemoryExtractor = () => {
+    // Cerveau local choisi : les souvenirs restent à la maison, extraits par son LLM, quel que
+    // soit le fournisseur de mémoire réglé pour OpenAI ou Mistral.
+    if (selectedVoiceKey() && localVoice())
+      return createLocalMemoryExtractor(() => localAI.get(), localAI.apiKey());
+    const settings = customProvider.get();
+    if (settings.memoryProvider !== 'custom') return plainMemoryExtractor(settings.memoryProvider);
+    const fallback = plainMemoryExtractor(settings.memoryFallback);
+    const key = customKey();
+    if (!key || !settings.baseUrl || !settings.memoryModel) return fallback;
+    return withMemoryFallback(
+      createCompatibleMemoryExtractor(key, settings.baseUrl, settings.memoryModel),
+      fallback,
+    );
   };
   const makeImageCreator = options.openaiImageCreator ?? createOpenAIImageCreator;
   let openaiImageCreator = initialKey ? makeImageCreator(initialKey) : null;
@@ -358,7 +511,10 @@ export async function createApp(
       agents,
       imageGeneration,
       mail: mailer,
+      alarms: alarmTools,
+      player,
       personality: (id) => personality.get(id),
+      delegationModel,
     },
     now,
   );
@@ -375,9 +531,25 @@ export async function createApp(
           ? 'Cerveau local incomplet : LLM, écoute et voix à renseigner'
           : `Clé ${initialProvider === 'mistral' ? 'Mistral' : 'OpenAI'} absente`,
   );
-  const controller = new SessionController(profiles, live, now, preferences, (name, details) =>
-    logs.write('info', 'mesure', name, details),
+  const voiceUsage = new VoiceUsage(
+    db,
+    now,
+    () => timeZone,
+    () => live.provider(),
   );
+  // Chaque conversation ouverte chez le fournisseur s’ajoute au temps du jour, par fournisseur.
+  const recordVoiceUsage = voiceUsageMeasure(
+    voiceUsage,
+    () => live.provider(),
+    (error) =>
+      logs.write('warn', 'mesure', 'Temps de conversation non enregistré', {
+        error: error instanceof Error ? error.message : String(error),
+      }),
+  );
+  const controller = new SessionController(profiles, live, now, preferences, (name, details) => {
+    logs.write('info', 'mesure', name, details);
+    recordVoiceUsage(name, details);
+  });
   controller.setSetup({
     openaiKey: !!initialKey,
     mistralKey: !!secretStore.get('MISTRAL_API_KEY'),
@@ -394,6 +566,10 @@ export async function createApp(
     now,
     options.screensaverFetch,
   );
+  const googlePhotos = new GooglePhotosAlbum(db, options.screensaverFetch, now, (details) => {
+    logs.write('warn', 'screensaver', 'Échec de lecture de l’album Google Photos', details);
+  });
+  if (options.timers !== false) googlePhotos.start();
   imageGeneration.onActivity((activity) => controller.setImageActivity(activity));
   const ambient = new AmbientModules(
     addonRuntime,
@@ -402,6 +578,10 @@ export async function createApp(
     now,
   );
   controller.setAmbientProjection((state) => ambient.view(state));
+  controller.setAlarmsProjection((state) => alarms.mirrorView(state));
+  alarms.onChange(() => controller.publish());
+  controller.setPlayerProjection(() => player.mirrorView());
+  player.onChange(() => controller.publish());
   controller.setBrowserAudioReady(false);
   live.attach(controller);
   agents.onCapabilitiesChanged = (profileId) => live.refreshAgentTools(profileId);
@@ -410,7 +590,7 @@ export async function createApp(
   const memory = new PersonalMemory(
     new MemoryRepository(db, now),
     controller,
-    options.memoryExtractor ?? voiceMemoryExtractor(),
+    options.memoryExtractor ?? configuredMemoryExtractor(),
     now,
     logs,
   );
@@ -422,9 +602,11 @@ export async function createApp(
       openaiImageCreator = value ? makeImageCreator(value) : null;
       controller.setSetup({ openaiKey: !!value });
     }
+    if (name === 'CUSTOM_OPENAI_API_KEY' && !options.memoryExtractor)
+      memory.setExtractor(configuredMemoryExtractor());
     if (name === 'OPENAI_API_KEY' || name === 'MISTRAL_API_KEY') {
       live.setGateway(voiceGateway());
-      if (!options.memoryExtractor) memory.setExtractor(voiceMemoryExtractor());
+      if (!options.memoryExtractor) memory.setExtractor(configuredMemoryExtractor());
       controller.setSetup({
         mistralKey: !!secretStore.get('MISTRAL_API_KEY'),
         voiceKey: !!selectedVoiceKey(),
@@ -434,7 +616,7 @@ export async function createApp(
       name,
       source: secretStore.source(name),
     });
-    broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true);
+    broadcastDevices();
   });
   let lastDeviceLog = '';
   let imageGenerationRuntime!: ImageGenerationRuntime;
@@ -478,7 +660,26 @@ export async function createApp(
     live,
     heartbeat: options.timers !== false,
   });
+  const satelliteGestures = new SatelliteGestures({
+    db,
+    store: satelliteStore,
+    hub: satellites,
+    controller,
+    home: homeAssistant,
+  });
+  satellites.onGesture((id, gesture, current) => satelliteGestures.receive(id, gesture, current));
   live.attachSatelliteOutput((satelliteId, pcm) => satellites.play(satelliteId, pcm));
+  live.attachSatelliteVolume((satelliteId, args) =>
+    setSatelliteVolume(satelliteStore, satellites, satelliteId, args),
+  );
+  // Un minuteur demandé dans la cuisine sonne dans la cuisine, si son satellite sait sonner.
+  satellites.attachAlarms({
+    ringingOn: (satelliteId) => alarms.ringingOn(satelliteId),
+    sound: () => alarms.settings().sound,
+    stopOn: (satelliteId) => alarms.stopOn(satelliteId),
+    targetsChanged: () => alarms.setRingTargets((target) => satellites.rings(target)),
+  });
+  alarms.onChange(() => satellites.syncRing());
   const devices = () => {
     const local = perception.snapshot();
     return {
@@ -511,7 +712,7 @@ export async function createApp(
     db,
     controller,
     () => {
-      broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true);
+      broadcastDevices();
     },
     now,
     undefined,
@@ -521,14 +722,14 @@ export async function createApp(
   // Raspberry Pi : la description de la scène est trop lourde, seule la reconnaissance reste.
   if (config.machine?.small) vision.restrict(smallMachineReason(config.machine));
   const downloads = new ModelDownloads(
-    () => broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true),
+    () => broadcastDevices(),
     (model) => vision.modelInstalled(model),
     undefined,
     options.modelLauncher,
   );
   imageGenerationRuntime = new ImageGenerationRuntime(
     imageGeneration,
-    () => broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true),
+    () => broadcastDevices(),
     imageGenerationToken,
     config.origins[0] ?? 'http://127.0.0.1:3000',
     options.imageGenerationRoot,
@@ -634,24 +835,32 @@ export async function createApp(
   };
 
   /**
-   * La requête vient de l'ordinateur lui-même. Une requête sans socket ne vient pas du réseau :
+   * La requête vient de la boucle locale. Une requête sans socket ne vient pas du réseau :
    * elle est injectée dans le processus (tests, WebSocket simulés).
    */
-  function fromMachine(request: FastifyRequest): boolean {
+  function fromLoopback(request: FastifyRequest): boolean {
     const socket = request.raw.socket as { remoteAddress?: string } | undefined;
     return !socket || isLoopback(socket.remoteAddress);
+  }
+  /**
+   * La requête vient de l'ordinateur du miroir, qui n'a besoin d'aucune autorisation. Sans
+   * confiance dans la boucle locale (CORNELIUS_TRUST_LOOPBACK=0), elle est traitée comme un
+   * appareil du réseau local.
+   */
+  function fromMachine(request: FastifyRequest): boolean {
+    return config.trustLoopback !== false && fromLoopback(request);
   }
   const lanPairingMessage =
     'Appareil non autorisé : connectez-vous une fois avec le mot de passe administrateur pour en faire un miroir.';
   /** Pages, fichiers de l'interface et connexion : servis à tout appareil du réseau local. */
-  function lanPublic(url: string): boolean {
-    const path = url.split('?')[0]!;
+  function lanPublic(path: string): boolean {
     if (['/api/health', '/api/auth', '/api/login', '/api/logout'].includes(path)) return true;
     return !(
       path.startsWith('/api/') ||
       path.startsWith('/events') ||
       path.startsWith('/audio') ||
       path.startsWith('/wake-audio') ||
+      path.startsWith('/voice-audio') ||
       path.startsWith('/camera-stream')
     );
   }
@@ -671,19 +880,24 @@ export async function createApp(
     // Clients : la machine elle-même, et le réseau local quand il est ouvert. Une adresse
     // publique (port redirigé par un routeur) est toujours refusée.
     const lan = config.lan === true;
-    if (!fromMachine(request) && !(lan && isPrivateAddress(request.raw.socket?.remoteAddress)))
+    if (!fromLoopback(request) && !(lan && isPrivateAddress(request.raw.socket?.remoteAddress)))
       return reply.code(403).send({ error: 'Accès réservé au réseau local.' });
     if (!allowedHostname(request.hostname, lan, config.allowedHosts ?? []))
       return reply.code(403).send({ error: 'Hôte non autorisé.' });
+    // Tous les contrôles ci-dessous lisent le chemin décodé, celui que le routeur servira.
+    const path = requestPath(request.url);
+    if (path === null) return reply.code(400).send({ error: 'Adresse invalide.' });
     // La perception et le générateur d'images tournent sur la machine : jamais par le réseau.
     if (
-      (request.url.startsWith('/perception') || request.url.startsWith('/image-generation')) &&
-      !fromMachine(request)
+      (path.startsWith('/perception') || path.startsWith('/image-generation')) &&
+      !fromLoopback(request)
     )
       return reply.code(403).send({ error: 'Réservé à cet ordinateur.' });
+    // Déclencheurs externes (Home Assistant) : leur jeton remplace cookie et origine.
+    if (triggerRoute(path)) return;
     // Le miroir n'a pas de mot de passe sur la machine. Depuis un autre appareil, ses données
     // (état, son, événements) demandent une session d'administration ou un appareil autorisé.
-    if (!fromMachine(request) && !lanPublic(request.url) && !lanAuthorized(request))
+    if (!fromMachine(request) && !lanPublic(path) && !lanAuthorized(request))
       return reply.code(401).send({ error: lanPairingMessage });
     const origin = request.headers.origin;
     const mutation = !['GET', 'HEAD', 'OPTIONS'].includes(request.method);
@@ -692,11 +906,12 @@ export async function createApp(
     if (
       (origin && !config.origins.includes(origin) && !sameOrigin) ||
       ((mutation ||
-        request.url.startsWith('/events') ||
-        request.url.startsWith('/perception') ||
-        request.url.startsWith('/audio') ||
-        request.url.startsWith('/wake-audio') ||
-        request.url.startsWith('/camera-stream')) &&
+        path.startsWith('/events') ||
+        path.startsWith('/perception') ||
+        path.startsWith('/audio') ||
+        path.startsWith('/wake-audio') ||
+        path.startsWith('/voice-audio') ||
+        path.startsWith('/camera-stream')) &&
         !origin)
     ) {
       return reply.code(403).send({ error: 'Origine non autorisée.' });
@@ -744,6 +959,19 @@ export async function createApp(
       .send(readFileSync(file));
   });
 
+  function currentKiosk(req: FastifyRequest): boolean {
+    return !!kiosk && !!req.cookies[kioskCookie] && kiosk.kioskId === req.cookies[kioskCookie];
+  }
+  registerPlayer(app, {
+    player,
+    logs,
+    requireAdmin,
+    // Seul l’onglet courant du miroir lit le flux et accuse réception.
+    kiosk: async (req, reply) => {
+      if (!currentKiosk(req))
+        await reply.code(409).send({ error: 'Un autre onglet affiche déjà le miroir.' });
+    },
+  });
   registerHardware(app, {
     logs,
     live,
@@ -752,10 +980,9 @@ export async function createApp(
     wakeArbiter,
     vision,
     downloads,
-    authorize: (role) => (role === 'admin' ? requireAdmin : async () => {}),
+    requireAdmin,
     devices,
-    currentKiosk: (req) =>
-      !!kiosk && !!req.cookies[kioskCookie] && kiosk.kioskId === req.cookies[kioskCookie],
+    currentKiosk,
     workerAuthorized: (req) =>
       !!config.perceptionToken &&
       equalSecret(String(req.headers.authorization ?? ''), 'Bearer ' + config.perceptionToken),
@@ -763,13 +990,15 @@ export async function createApp(
   });
 
   registerHomeAssistant(app, homeAssistant, requireAdmin, () => controller.homeAssistantChanged());
+  satelliteGestures.register(app, requireAdmin);
   registerAgents(app, agents, requireAdmin);
-  registerScreensaver(app, screensaver, controller, requireAdmin);
+  registerScreensaver(app, screensaver, controller, requireAdmin, googlePhotos);
   const satellitePairing = new SatellitePairing(logs, now);
   registerSatellites(app, {
     store: satelliteStore,
     hub: satellites,
     pairing: satellitePairing,
+    onRemove: (id) => satelliteGestures.forget(id),
     profiles,
     requireAdmin,
   });
@@ -789,7 +1018,7 @@ export async function createApp(
     requireAdmin,
     onChange: () => {
       live.setGateway(voiceGateway());
-      if (!options.memoryExtractor) memory.setExtractor(voiceMemoryExtractor());
+      if (!options.memoryExtractor) memory.setExtractor(configuredMemoryExtractor());
       controller.setSetup({ voiceKey: !!selectedVoiceKey() });
       broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true);
     },
@@ -801,6 +1030,38 @@ export async function createApp(
     secrets: secretStore,
     requireAdmin,
     onChanged: mailChanged,
+  });
+  // Activer ou couper les alarmes ajoute ou retire leurs outils : la conversation est relancée.
+  let alarmsEnabled = alarms.settings().enabled;
+  registerAlarms(app, {
+    alarms,
+    profiles,
+    requireAdmin,
+    onSettingsChanged: () => {
+      const enabled = alarms.settings().enabled;
+      if (enabled === alarmsEnabled) return;
+      alarmsEnabled = enabled;
+      controller.restart('Réglage des alarmes modifié.');
+    },
+  });
+  // Recherche quotidienne des mises à jour (Cornelius et dépôts), sans rien appliquer.
+  let updateTimer: NodeJS.Timeout | null = null;
+  if (config.autoUpdateCheck) {
+    const checkUpdates = () => {
+      void coreUpdater.check();
+      void moduleStore?.checkAll();
+      updateTimer = setTimeout(checkUpdates, 24 * 3_600_000);
+      updateTimer.unref();
+    };
+    updateTimer = setTimeout(checkUpdates, 120_000);
+    updateTimer.unref();
+  }
+  registerModuleStore(app, {
+    store: moduleStore,
+    core: coreUpdater,
+    coreVersion,
+    instances: addonInstances,
+    requireAdmin,
   });
   registerAddons(app, {
     runtime: addonRuntime,
@@ -962,7 +1223,7 @@ export async function createApp(
       return { ok: true };
     },
   );
-  app.get('/api/health', async () => ({ status: 'ok', version: '0.1.0' }));
+  app.get('/api/health', async () => ({ status: 'ok', version: coreVersion }));
   app.get<{ Querystring: { role?: string } }>('/api/auth', async (request, reply) => {
     if (request.query.role === 'admin') {
       const id = adminIdentity(request);
@@ -988,7 +1249,7 @@ export async function createApp(
       if (defaultPassword() && !fromMachine(request))
         return reply.code(403).send({
           error:
-            'Mot de passe par défaut : changez-le d’abord dans l’administration, sur l’ordinateur du miroir (Mise en route), ou dans un terminal de cet ordinateur avec npm run password.',
+            'Mot de passe par défaut : changez-le d’abord dans l’administration, sur l’ordinateur du miroir (Clés et accès), ou dans un terminal de cet ordinateur avec npm run password.',
         });
       purgeSessions();
       const existing = request.cookies[adminCookie];
@@ -1027,7 +1288,7 @@ export async function createApp(
       const keep = adminIdentity(request);
       for (const id of [...sessions.keys()]) if (id !== keep) closeAdminSession(id);
       logs.write('info', 'local', 'Mot de passe administrateur changé');
-      broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true);
+      broadcastDevices();
       return { ok: true, source: adminPassword.source() };
     },
   );
@@ -1065,12 +1326,28 @@ export async function createApp(
         note: 'Accès Voice Agents nécessaire',
       },
       {
+        ...describe('CUSTOM_OPENAI_API_KEY'),
+        group: 'providers' as const,
+        label: 'Clé mémoire personnalisée',
+        usedBy: 'Extraction de la mémoire personnelle',
+        url: null,
+        note: 'API compatible OpenAI',
+      },
+      {
         ...describe(MAIL_PASSWORD_SECRET),
         group: 'providers' as const,
         label: 'Mot de passe SMTP',
         usedBy: 'Envoi par e-mail',
         url: null,
         note: 'Le mot de passe du compte d’envoi, ou un mot de passe d’application (Gmail, iCloud). Le reste se règle dans Modules → E-mail.',
+      },
+      {
+        ...describe(TRIGGER_TOKEN_SECRET),
+        group: 'providers' as const,
+        label: 'Jeton de déclenchement',
+        usedBy: 'Home Assistant : POST /api/trigger/start',
+        url: null,
+        note: 'Facultatif. Sans jeton, le réseau local suffit. Avec un jeton, Home Assistant l’envoie dans l’en-tête Authorization: Bearer.',
       },
       ...[
         ...new Map([...addonSecrets.values()].map((secret) => [secret.env, secret])).values(),
@@ -1081,10 +1358,37 @@ export async function createApp(
         label: secret.label.replace(/^(un|une)\s+/u, '').replace(/^./u, (c) => c.toUpperCase()),
         usedBy: secret.addon.sourceLabel,
         url: secret.url ?? null,
-        note: secret.note ?? null,
+        // Jeton facultatif : le module fonctionne sans, le dire à côté de la précision du module.
+        note: secret.optional
+          ? ['Facultatif', secret.note].filter(Boolean).join(' · ')
+          : (secret.note ?? null),
       })),
     ];
   }
+  app.get('/api/admin/custom-provider', { preHandler: requireAdmin }, async () =>
+    customProvider.view(!!customKey()),
+  );
+  app.patch('/api/admin/custom-provider', { preHandler: requireAdmin }, async (request, reply) => {
+    if (!validCustomProviderSettings(request.body))
+      return reply.code(400).send({ error: 'Configuration du fournisseur invalide.' });
+    customProvider.set(request.body);
+    if (!options.memoryExtractor) memory.setExtractor(configuredMemoryExtractor());
+    return customProvider.view(!!customKey());
+  });
+  app.post(
+    '/api/admin/custom-provider/models',
+    { preHandler: requireAdmin },
+    async (_request, reply) => {
+      const key = customKey();
+      if (!key) return reply.code(400).send({ error: 'Ajoutez d’abord la clé personnalisée.' });
+      try {
+        await customProvider.discover(key);
+        return customProvider.view(true);
+      } catch {
+        return reply.code(502).send({ error: 'Impossible de lire les modèles du fournisseur.' });
+      }
+    },
+  );
   const knownSecret = (env: string) => secretViews().some((secret) => secret.env === env);
   app.get('/api/admin/secrets', { preHandler: requireAdmin }, async () => ({
     secrets: secretViews(),
@@ -1114,7 +1418,7 @@ export async function createApp(
     trustedDevices.clear();
     for (const [socket, client] of clients)
       if (client.role === 'kiosk' && client.remote) socket.close(1008, lanPairingMessage);
-    broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true);
+    broadcastDevices();
     return { ok: true };
   });
   app.post('/api/logout', async (request, reply) => {
@@ -1138,6 +1442,58 @@ export async function createApp(
       return controller.snapshot();
     },
   );
+  // Déclencheur externe : même effet que le bouton Démarrer. Home Assistant l'appelle avec
+  // le jeton CORNELIUS_TRIGGER_TOKEN (rest_command), par exemple au geste d'une baguette.
+  void app.register(async (scope) => {
+    // Le corps ne sert à rien ici : Home Assistant envoie son POST avec le type de contenu qu'il
+    // veut (formulaire, JSON vide, aucun). Tout est accepté et ignoré, sans erreur 415 ou 400.
+    scope.addContentTypeParser(
+      ['application/json', 'text/plain', '*'],
+      { parseAs: 'buffer', bodyLimit: 4096 },
+      (_request, _body, done) => done(null, undefined),
+    );
+    scope.post(
+      '/api/trigger/start',
+      {
+        config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+        preHandler: async (request, reply) => {
+          const token = secretStore.get(TRIGGER_TOKEN_SECRET);
+          if (token) {
+            if (!equalSecret(String(request.headers.authorization ?? ''), 'Bearer ' + token))
+              return reply.code(401).send({ error: 'Jeton de déclenchement invalide.' });
+            return;
+          }
+          // Sans jeton, le réseau local suffit ; une page web ne doit pas pouvoir l'appeler à
+          // l'insu de la personne : un navigateur envoie toujours Origin, pas Home Assistant.
+          if (request.headers.origin)
+            return reply.code(403).send({
+              error: 'Sans jeton, le déclencheur refuse les appels venant d’un navigateur.',
+            });
+        },
+      },
+      async () => {
+        controller.command({ type: 'start' });
+        const { session, diagnostic } = controller.snapshot().state;
+        const started = ['connecting', 'ready'].includes(session.phase);
+        // Raison lisible quand rien ne s'ouvre : Home Assistant peut l'afficher ou la journaliser.
+        const reason = started
+          ? null
+          : session.phase === 'closing'
+            ? 'Conversation en cours de fermeture : elle va se rouvrir.'
+            : (diagnostic ??
+              session.reason ??
+              (session.mode === 4
+                ? 'Démarrage impossible pour le moment.'
+                : 'Personne n’est détecté devant le miroir.'));
+        logs.write('info', 'session', 'Démarrage par un déclencheur externe', {
+          started,
+          phase: session.phase,
+          reason,
+        });
+        return { started, phase: session.phase, reason };
+      },
+    );
+  });
 
   const personalitySchema = compile<{ instructions: string }>({
     type: 'object',
@@ -1160,6 +1516,7 @@ export async function createApp(
       ...agents.tools(profileId),
       ...imageGeneration.tools(),
       ...mailer.tools(profileId),
+      ...alarmTools.tools(profileId),
       ...vision.tools(),
       ...memory.tools(),
     ];
@@ -1167,6 +1524,7 @@ export async function createApp(
     const features = {
       webSearch: controller.isWebSearchEnabled(),
       voice: controller.getSpeechVoice(),
+      delegationModel: delegationModel(),
     };
     const base = liveConfiguration(tools, undefined, delegationMode, features);
     const effective = liveConfiguration(tools, preferences, delegationMode, features);
@@ -1318,7 +1676,7 @@ export async function createApp(
     else if (wasBlocked) controller.resumeAutomatic();
     controller.publish();
     // La génération d’image par OpenAI suit le même blocage.
-    broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true);
+    broadcastDevices();
     return controller.snapshot();
   });
   const privacySchema = compile<{ enabled: boolean }>({
@@ -1341,7 +1699,7 @@ export async function createApp(
       });
     controller.setPresenceTimings(request.body);
     perception.refreshPresenceTimings();
-    broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true);
+    broadcastDevices();
     return controller.getPresenceTimings();
   });
   const delegationModeSchema = compile<{ mode: DelegationMode }>({
@@ -1387,6 +1745,34 @@ export async function createApp(
     controller.setSilenceClose(request.body);
     return controller.snapshot();
   });
+  app.get('/api/admin/voice-usage', { preHandler: requireAdmin }, async () => voiceUsage.view());
+  const voicePriceSchema = compile<{ perMinute: number | null; currency: '$' | '€' }>({
+    type: 'object',
+    additionalProperties: false,
+    required: ['perMinute', 'currency'],
+    properties: {
+      perMinute: { anyOf: [{ type: 'number', minimum: 0, maximum: 10 }, { type: 'null' }] },
+      currency: { enum: ['$', '€'] },
+    },
+  });
+  app.patch(
+    '/api/admin/voice-usage/price',
+    { preHandler: requireAdmin },
+    async (request, reply) => {
+      if (!voicePriceSchema(request.body))
+        return reply
+          .code(400)
+          .send({ error: 'Prix par minute invalide : de 0 à 10, en $ ou en €.' });
+      voiceUsage.setPrice(request.body.perMinute, request.body.currency);
+      return voiceUsage.view();
+    },
+  );
+  app.patch('/api/admin/reply-close', { preHandler: requireAdmin }, async (request, reply) => {
+    if (!enabledSchema(request.body))
+      return reply.code(400).send({ error: 'Fermeture après la réponse invalide.' });
+    controller.setReplyClose(request.body.enabled);
+    return controller.snapshot();
+  });
   const greetingSchema = compile<{ mode: GreetingMode }>({
     type: 'object',
     additionalProperties: false,
@@ -1428,13 +1814,86 @@ export async function createApp(
         !secretStore.get(provider === 'mistral' ? 'MISTRAL_API_KEY' : 'OPENAI_API_KEY')
       )
         return reply.code(400).send({
-          error: 'Ajoutez d’abord la clé de ce fournisseur dans Mise en route → Clés et jetons.',
+          error: 'Ajoutez d’abord la clé de ce fournisseur dans Clés et accès → Clés et jetons.',
         });
       controller.setVoiceProvider(provider);
       live.setGateway(voiceGateway());
-      if (!options.memoryExtractor) memory.setExtractor(voiceMemoryExtractor());
       controller.setSetup({ voiceKey: !!selectedVoiceKey() });
-      broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true);
+      broadcastDevices();
+      return controller.snapshot();
+    },
+  );
+  // Serveur Live compatible : remplace OpenAI pour la conversation (miroir et satellites).
+  const liveEndpointView = (): LiveEndpointView => {
+    const endpoint = liveEndpoint();
+    return {
+      ...endpoint,
+      models: liveModels,
+      kind: endpoint.source === 'default' ? 'openai' : liveIsLocalive ? 'localive' : 'compatible',
+    };
+  };
+  app.get('/api/admin/live-endpoint', { preHandler: requireAdmin }, async () => liveEndpointView());
+  app.patch<{ Body: { baseUrl?: unknown } }>(
+    '/api/admin/live-endpoint',
+    { preHandler: requireAdmin },
+    async (request, reply) => {
+      const baseUrl = request.body?.baseUrl;
+      const error = liveBaseUrlError(baseUrl);
+      if (error || typeof baseUrl !== 'string') return reply.code(400).send({ error });
+      if (!['idle', 'blocked'].includes(controller.sessionState().phase))
+        return reply
+          .code(409)
+          .send({ error: 'Terminez la conversation avant de changer de serveur Live.' });
+      const before = liveEndpoint().effectiveBaseUrl;
+      preferences.setLiveBaseUrl(baseUrl);
+      const after = liveEndpoint().effectiveBaseUrl;
+      if (after !== before) {
+        liveModels = [];
+        liveIsLocalive = false;
+        live.setGateway(voiceGateway());
+        logs.write('info', 'openai', 'Serveur Live modifié', { baseUrl: after });
+      }
+      return liveEndpointView();
+    },
+  );
+  app.post(
+    '/api/admin/live-endpoint/models',
+    {
+      preHandler: requireAdmin,
+      config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    },
+    async (_request, reply) => {
+      const key = openaiKey();
+      if (!key)
+        return reply
+          .code(400)
+          .send({ error: 'Ajoutez d’abord la clé OpenAI dans Clés et accès → Clés et jetons.' });
+      const { effectiveBaseUrl } = liveEndpoint();
+      try {
+        ({ models: liveModels, localive: liveIsLocalive } = await listLiveModels(
+          key,
+          effectiveBaseUrl,
+        ));
+      } catch (error) {
+        logs.write('warn', 'openai', 'Liste des modèles Live illisible', {
+          baseUrl: effectiveBaseUrl,
+          error,
+        });
+        return reply
+          .code(502)
+          .send({ error: 'Impossible de lire la liste des modèles sur le serveur Live.' });
+      }
+      return liveEndpointView();
+    },
+  );
+  app.patch<{ Body: { model?: unknown } }>(
+    '/api/admin/delegation-model',
+    { preHandler: requireAdmin },
+    async (request, reply) => {
+      const model = request.body?.model;
+      if (!isDelegationModel(model))
+        return reply.code(400).send({ error: 'Modèle de délégation invalide.' });
+      controller.setDelegationModel(model);
       return controller.snapshot();
     },
   );
@@ -1564,6 +2023,12 @@ export async function createApp(
           // resynchronisation garde la conversation, et le délai navigateur (5 s) la ferme
           // si la page ne revient pas. Une fermeture voulue par la page la libère aussitôt.
           if (![1006, 1011, 1013].includes(code)) controller.setBrowserAudioReady(false);
+          // Plus de miroir, plus de son : la lecture s’arrête, sauf si la page revient vite
+          // (coupure réseau brève) ou si un autre onglet a déjà pris le relais.
+          const grace = [1006, 1011, 1013].includes(code) ? 10_000 : 0;
+          setTimeout(() => {
+            if (!kiosk) player.stop('déconnexion');
+          }, grace).unref();
         }
       });
       socket.send(JSON.stringify(controller.snapshot()));
@@ -1572,6 +2037,10 @@ export async function createApp(
         socket.send(JSON.stringify({ schemaVersion: 1, type: 'devices', status: devices() }));
     },
   );
+
+  function broadcastDevices() {
+    broadcast({ schemaVersion: 1, type: 'devices', status: devices() }, true);
+  }
 
   function broadcast(event: unknown, adminOnly = false) {
     const payload = JSON.stringify(event);
@@ -1625,8 +2094,16 @@ export async function createApp(
           vision.tick();
           memory.tick();
           agents.tick();
+          alarms.tick();
           const state = controller.snapshot().state;
           const profileId = state.activeProfile?.id;
+          // Ce qui sonne, puis ce qui a été manqué : une annonce à la fois.
+          if (state.session.phase === 'ready')
+            for (const notice of alarmTools.notices(state)) {
+              const outcome = live.deliverAlarmNotice(notice.key, notice.content, notice.target);
+              if (outcome === 'delivered') notice.acknowledge?.();
+              if (outcome !== 'seen') break;
+            }
           if (profileId && state.session.phase === 'ready') {
             agents.resume(profileId, state.session.interactionId!);
             const task = agents.pendingDelivery(profileId);
@@ -1643,6 +2120,8 @@ export async function createApp(
   heartbeatTimer?.unref();
   controllerTimer?.unref();
   app.addHook('onClose', async () => {
+    if (updateTimer) clearTimeout(updateTimer);
+    await googlePhotos.dispose();
     logs.write('info', 'local', 'Arrêt du serveur');
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     if (controllerTimer) clearInterval(controllerTimer);
@@ -1663,5 +2142,5 @@ export async function createApp(
     perception.dispose();
     db.close();
   });
-  return { app, controller, profiles, logs, memory, agents };
+  return { app, controller, live, profiles, logs, memory, agents, alarms, player };
 }
