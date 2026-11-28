@@ -1,5 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
-import { origin } from './env';
+import { expect, test } from '@playwright/test';
+import { login, origin } from './env';
 import { withModuleTokens } from './module-tokens';
 
 const created: string[] = [];
@@ -12,19 +12,18 @@ test.afterEach(async ({ page }) => {
   }
 });
 
-async function login(page: Page) {
-  await page.goto('/admin');
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
-}
-
 test('une source créée désactivée le reste après actualisation', async ({ page }) => {
   await withModuleTokens(page);
   await login(page);
   await page.getByRole('button', { name: 'Modules', exact: true }).click();
   await page.locator('#module-weather > summary').click();
+  // Hors de France, la carte Météo renvoie vers Météo libre, à installer depuis le catalogue.
+  const horsFrance = page.getByTestId('weather-outside-france');
+  await expect(horsFrance).toContainText('Météo Concept couvre la France seulement.');
+  await expect(horsFrance.getByRole('link', { name: 'Installer des modules' })).toHaveAttribute(
+    'href',
+    '#catalogue',
+  );
   await page
     .locator('[data-slot="card"]')
     .filter({ has: page.getByText('Météo Concept', { exact: true }) })

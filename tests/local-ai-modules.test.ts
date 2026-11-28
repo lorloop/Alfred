@@ -51,8 +51,27 @@ test('les outils réservés au cerveau local suivent le fournisseur choisi', (t)
   const runtime = new AddonRuntime({
     addons: [module('searxng'), module('meteo')],
     instances: new AddonRepository(db),
-    http: { fetch: async () => ({ status: 500, headers: {}, text: () => '', json: () => null }) },
+    http: {
+      fetch: async () => ({
+        status: 500,
+        headers: {},
+        text: () => '',
+        json: () => null,
+        bytes: () => new Uint8Array(0),
+      }),
+    },
   });
+  // Un module sans source n’est pas proposé au modèle : chacun en reçoit une.
+  const instances = new AddonRepository(db);
+  for (const addonId of ['searxng', 'meteo'])
+    instances.createInstance({
+      addonId,
+      profileId: null,
+      ref: 'maison',
+      label: 'Maison',
+      config: {},
+      configVersion: 1,
+    });
   let local = false;
   restrictLocalOnlyTools(runtime, () => local);
   assert.deepEqual(

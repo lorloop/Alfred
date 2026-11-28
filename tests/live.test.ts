@@ -8,6 +8,9 @@ import type { MediaSessionConfig } from 'openai/resources/live/live';
 import { openDatabase, ProfileRepository, SessionPreferences } from '../server/storage.js';
 import { SessionController } from '../server/controller.js';
 import { LiveTransport } from '../server/live/transport.js';
+import { Alarms } from '../server/alarms.js';
+import { AlarmsRepository } from '../server/alarms-store.js';
+import { AlarmTools } from '../server/alarms-tools.js';
 import type { LiveGateway } from '../server/live/gateway.js';
 import { liveConfiguration } from '../server/live/configuration.js';
 import type { DelegationMode } from '../shared/delegation.js';
@@ -353,6 +356,29 @@ test('Live ouvre une seule session, limite les droits du navigateur et se libèr
     (config.delegation as MediaSessionConfig.Responses).responses.service_tier,
     'priority',
   );
+});
+test('consigne des thermostats : consigne de délégation seulement avec home_assistant__climate', () => {
+  const tool = (name: string) => ({
+    name,
+    description: name,
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+  });
+  const instructions = (names: string[]) => {
+    const config = liveConfiguration(names.map(tool));
+    return {
+      delegation: (config.delegation as MediaSessionConfig.Responses).responses.instructions ?? '',
+      live: config.instructions ?? '',
+    };
+  };
+  const without = instructions(['home_assistant__read']);
+  assert.ok(!without.delegation.includes('home_assistant__climate'));
+  const withClimate = instructions(['home_assistant__climate']);
+  assert.match(
+    withClimate.delegation,
+    /consigne d’un thermostat, appelle home_assistant__climate/u,
+  );
+  // Le thermostat seul suffit pour que la conversation sache déléguer une demande de maison.
+  assert.match(withClimate.live, /allume le salon/u);
 });
 test('une clôture sans acquittement du fournisseur libère la session et permet une nouvelle', async (t) => {
   const f = fixture(t);
@@ -748,6 +774,96 @@ test('mail__send reçoit l’image affichée et la personne qui parle ; le promp
   );
 });
 
+test('alarms__set règle un minuteur, affiche sa carte et rend l’heure à redire', async (t) => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  const alarms = new Alarms(new AlarmsRepository(db), 'Europe/Paris');
+  const f = fixture(t, { integrations: { alarms: new AlarmTools(alarms) } });
+  await f.ready();
+  const config = f.configs[0]!;
+  assert.match(String(config.instructions), /Réveils, minuteurs et rappels : .*alarms__set/u);
+  const delegation = (config.delegation as MediaSessionConfig.Responses).responses;
+  assert.match(String(delegation.instructions), /Reprends atLocal et inWords tels quels/u);
+  for (const name of ['alarms__set', 'alarms__list', 'alarms__cancel'])
+    assert.ok(delegation.tools?.some((tool) => 'name' in tool && tool.name === name));
+  f.emit({
+    type: 'response.event',
+    delegation_id: 'alarms-delegation',
+    event: {
+      type: 'response.output_item.done',
+      item: {
+        type: 'function_call',
+        call_id: 'alarms-call',
+        name: 'alarms__set',
+        arguments: JSON.stringify({
+          kind: 'timer',
+          time: null,
+          date: null,
+          inMinutes: null,
+          durationSeconds: 600,
+          days: [],
+          label: 'pâtes',
+          owner: 'foyer',
+        }),
+      },
+    },
+  });
+  await setImmediate();
+  const [timer] = alarms.active(null);
+  assert.equal(timer?.label, 'pâtes');
+  assert.equal(timer?.target, 'mirror');
+  const card = f.controller.snapshot().state.cards[0]?.content;
+  assert.equal(card?.cardType === 'luna' && card.title, 'Minuteur lancé');
+  assert.ok(
+    f.sent.some(
+      (event) =>
+        event.type === 'response.item.create' &&
+        JSON.stringify(event).includes('Minuteur « pâtes » de 10 min lancé'),
+    ),
+  );
+});
+
+test('satellite__volume : proposé au satellite seulement, consigne ajoutée', (t) => {
+  const tool = {
+    name: 'satellite__volume',
+    description: 'Volume.',
+    parameters: { type: 'object', additionalProperties: false, required: [], properties: {} },
+  };
+  const config = liveConfiguration([tool], undefined, undefined, { voiceOnly: true });
+  assert.match(String(config.instructions), /Volume : .*satellite__volume/u);
+  assert.match(
+    String((config.delegation as MediaSessionConfig.Responses).responses.instructions),
+    /appelle satellite__volume avec level/u,
+  );
+  const f = fixture(t);
+  f.live.attachSatelliteVolume(() => {
+    throw new Error('jamais appelé');
+  });
+  // Conversation du miroir : l’outil n’est pas proposé.
+  return f.ready().then(() => {
+    const tools = (f.configs[0]!.delegation as MediaSessionConfig.Responses).responses.tools ?? [];
+    assert.ok(!tools.some((entry) => 'name' in entry && entry.name === 'satellite__volume'));
+  });
+});
+
+test('une alarme qui sonne est annoncée une fois par conversation, sans se bousculer', async (t) => {
+  const f = fixture(t);
+  assert.equal(f.live.deliverAlarmNotice('ringing:a:1', 'Le réveil sonne.'), 'busy');
+  await f.ready();
+  // Ce qui sonne dans la cuisine ne se dit pas dans la conversation du miroir.
+  assert.equal(f.live.deliverAlarmNotice('ringing:c:1', 'Ça sonne.', 'cuisine'), 'busy');
+  assert.equal(f.live.deliverAlarmNotice('ringing:a:1', 'Le réveil sonne.'), 'delivered');
+  assert.equal(f.live.deliverAlarmNotice('ringing:a:1', 'Le réveil sonne.'), 'seen');
+  // Une seconde annonce attend que la première ait été dite.
+  assert.equal(f.live.deliverAlarmNotice('missed:b:2', 'Rappel manqué.'), 'busy');
+  assert.equal(
+    f.sent.filter(
+      (event) => event.type === 'session.commentary.append' && event.content === 'Le réveil sonne.',
+    ).length,
+    1,
+  );
+});
+
 test('un arrêt avant toute création distante clôture sans appel fournisseur', async (t) => {
   const f = fixture(t);
   f.controller.command({ type: 'stop' });
@@ -851,7 +967,7 @@ test('unavailableReason distingue le blocage administrateur de la clé OpenAI ab
   const missing = new LiveTransport(null, () => false, logs);
   assert.equal(
     missing.unavailableReason(),
-    'Ajoutez la clé du fournisseur vocal choisi dans Mise en route → Clés et jetons.',
+    'Ajoutez la clé du fournisseur vocal choisi dans Clés et accès → Clés et jetons.',
   );
 });
 
@@ -1316,6 +1432,24 @@ for (const result of ['resolve', 'reject'] as const) {
     },
   );
 }
+
+test('après une création refusée, la session suivante garde son délai de clôture', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  f.gateway.create = async () => {
+    throw Object.assign(new Error('Clé refusée'), { status: 401 });
+  };
+  await assert.rejects(f.live.offer(f.scope, 'offer'), /refusée/);
+  assert.equal(f.controller.snapshot().state.session.phase, 'idle');
+  f.controller.command({ type: 'start' });
+  // Création sans réponse : seul le délai du transport peut libérer la clôture.
+  f.gateway.create = () => new Promise(() => {});
+  void f.live.offer(f.controller.scope(), 'next');
+  f.controller.command({ type: 'stop' });
+  assert.equal(f.controller.snapshot().state.session.phase, 'closing');
+  t.mock.timers.tick(5000);
+  assert.equal(f.controller.snapshot().state.session.phase, 'idle');
+});
 
 test('le watchdog du contrôleur peut libérer une clôture avant celui du transport', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

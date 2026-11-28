@@ -111,13 +111,13 @@ Liste générée depuis `package-lock.json` par `npm run notices`. « exécution
 | @jridgewell/trace-mapping | 0.3.31 | MIT | outil |
 | @leichtgewicht/ip-codec | 2.0.5 | MIT | exécution |
 | @livekit/mutex | 1.1.1 | Apache-2.0 | exécution |
-| @livekit/rtc-ffi-bindings-darwin-arm64 | 0.12.56 | Apache-2.0 | exécution |
-| @livekit/rtc-ffi-bindings-darwin-x64 | 0.12.56 | Apache-2.0 | exécution |
-| @livekit/rtc-ffi-bindings-linux-arm64-gnu | 0.12.56 | Apache-2.0 | exécution |
-| @livekit/rtc-ffi-bindings-linux-x64-gnu | 0.12.56 | Apache-2.0 | exécution |
-| @livekit/rtc-ffi-bindings-win32-x64-msvc | 0.12.56 | Apache-2.0 | exécution |
-| @livekit/rtc-ffi-bindings | 0.12.56 | Apache-2.0 | exécution |
-| @livekit/rtc-node | 0.13.28 | Apache-2.0 | exécution |
+| @livekit/rtc-ffi-bindings-darwin-arm64 | 0.12.73 | Apache-2.0 | exécution |
+| @livekit/rtc-ffi-bindings-darwin-x64 | 0.12.73 | Apache-2.0 | exécution |
+| @livekit/rtc-ffi-bindings-linux-arm64-gnu | 0.12.73 | Apache-2.0 | exécution |
+| @livekit/rtc-ffi-bindings-linux-x64-gnu | 0.12.73 | Apache-2.0 | exécution |
+| @livekit/rtc-ffi-bindings-win32-x64-msvc | 0.12.73 | Apache-2.0 | exécution |
+| @livekit/rtc-ffi-bindings | 0.12.73 | Apache-2.0 | exécution |
+| @livekit/rtc-node | 0.13.35 | Apache-2.0 | exécution |
 | @livekit/typed-emitter | 3.0.0 | MIT | exécution |
 | @lukeed/ms | 2.0.2 | MIT | exécution |
 | @mistralai/mistralai | 3.1.0 | Apache-2.0 | exécution |
@@ -270,7 +270,7 @@ Liste générée depuis `package-lock.json` par `npm run notices`. « exécution
 | atomic-sleep | 1.0.0 | MIT | exécution |
 | avvio | 9.3.0 | MIT | exécution |
 | balanced-match | 4.0.4 | MIT | exécution |
-| body-parser | 2.3.0 | MIT | exécution |
+| body-parser | 2.4.0 | MIT | exécution |
 | bonjour-service | 1.4.4 | MIT | exécution |
 | brace-expansion | 5.0.12 | MIT | exécution |
 | bytes | 3.1.2 | MIT | exécution |
@@ -313,7 +313,7 @@ Liste générée depuis `package-lock.json` par `npm run notices`. « exécution
 | eventsource | 3.0.7 | MIT | exécution |
 | express-rate-limit | 8.7.1 | MIT | exécution |
 | express | 5.3.0 | MIT | exécution |
-| fast-copy | 4.2.0 | MIT | exécution |
+| fast-copy | 4.3.3 | MIT | exécution |
 | fast-decode-uri-component | 1.0.1 | MIT | exécution |
 | fast-deep-equal | 3.1.3 | MIT | exécution |
 | fast-json-stringify | 7.0.1 | MIT | exécution |
@@ -473,7 +473,7 @@ Liste générée depuis `package-lock.json` par `npm run notices`. « exécution
 | statuses | 2.0.2 | MIT | exécution |
 | stream-shift | 1.0.3 | MIT | exécution |
 | string_decoder | 1.3.0 | MIT | exécution |
-| strip-json-comments | 5.0.3 | MIT | exécution |
+| strip-json-comments | 5.1.0 | MIT | exécution |
 | tailwind-merge | 3.7.0 | MIT | exécution |
 | tailwindcss | 4.3.3 | MIT | outil |
 | tapable | 2.3.3 | MIT | outil |

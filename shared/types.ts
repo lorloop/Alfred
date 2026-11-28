@@ -8,6 +8,8 @@ import type { GreetingMode, SilenceClose } from './conversation.js';
 import type { AddonIcon, AmbientDisplay, ModuleCard } from './addons.js';
 import type { Opening } from './opening.js';
 import type { ScreensaverState } from './screensaver.js';
+import type { AlarmsMirrorState } from './alarms.js';
+import type { PlayerMirrorState } from './player.js';
 
 export type { ModuleCard };
 
@@ -131,6 +133,8 @@ export interface MirrorState {
   /** Image en cours de création, signalée par un petit encart sur le miroir. */
   imageGeneration?: ImageGenerationActivity | null;
   delegationMode: DelegationMode;
+  /** Modèle de délégation imposé ; vide ou absent : celui du mode (Luna ou Astra). */
+  delegationModel?: string;
   /** Outil de recherche web natif de la délégation (module « Web ») ; absent : activé. */
   webSearchEnabled?: boolean;
   /** Accueil parlé d’une personne reconnue ; absent : « Bonjour Prénom ». */
@@ -139,6 +143,8 @@ export interface MirrorState {
   knownPeopleOnly?: boolean;
   /** Modes caméra : fin de la conversation après ce silence, même devant le miroir. */
   silenceClose?: SilenceClose;
+  /** Fermer la conversation dès la fin de la première réponse de Cornelius ; absent : non. */
+  replyClose?: boolean;
   /** Mode voix : la caméra s’allume au mot d’appel pour reconnaître la personne. */
   voiceRecognition?: boolean;
   /** Ouverture lue en deux questions : ce qui l’ouvre, et qui peut l’ouvrir. */
@@ -153,6 +159,10 @@ export interface MirrorState {
   profiles: Profile[];
   cards: DisplayCard[];
   ambientDisplays: AmbientDisplay[];
+  /** Réveils, minuteurs et rappels qui sonnent ; absent des anciens serveurs : rien. */
+  alarms?: AlarmsMirrorState;
+  /** Ce qui joue sur le miroir (radio, podcast d’un module) ; absent des anciens serveurs. */
+  player?: PlayerMirrorState | null;
   voice: VoiceActivity;
   /** Recherche web hébergée en cours pour la conversation Live active. */
   webSearchActive?: boolean;

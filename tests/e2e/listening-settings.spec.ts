@@ -1,13 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { origin, screenshots } from './env';
-
-async function login(page: Page, path: string) {
-  await page.goto(path);
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
-}
+import { login, origin, screenshots } from './env';
 
 const heading = (page: Page) => page.getByRole('heading', { level: 1 });
 
@@ -56,6 +48,32 @@ test('la fin de parole se choisit dans une liste, enregistrée au clic', async (
       ['/api/admin/opening', { trigger: 'gaze', audience: 'everyone', recognizeVoice: false }],
     ] as const)
       await page.request.patch(path, { headers: { origin }, data });
+  }
+});
+
+test('« Fermer après la première réponse » s’enregistre au clic', async ({ page }) => {
+  await login(page, '/admin#voice');
+  const option = page.getByRole('checkbox', { name: 'Fermer après la première réponse' });
+  await expect(option).not.toBeChecked();
+  try {
+    await option.click();
+    await expect(
+      page.getByText('Fin de parole : après la première réponse.', { exact: true }),
+    ).toBeVisible();
+    await expect(option).toBeChecked();
+    expect((await (await page.request.get('/api/state')).json()).state.replyClose).toBe(true);
+    await page
+      .locator('[data-slot="card"]')
+      .filter({ has: page.getByRole('heading', { name: 'Fin de parole', exact: true }) })
+      .screenshot({ path: `${screenshots}/fin-de-parole-reponse.png` });
+    await option.click();
+    await expect(option).not.toBeChecked();
+    expect((await (await page.request.get('/api/state')).json()).state.replyClose).toBe(false);
+  } finally {
+    await page.request.patch('/api/admin/reply-close', {
+      headers: { origin },
+      data: { enabled: false },
+    });
   }
 });
 

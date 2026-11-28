@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { GESTURES, type Gesture } from '../shared/satellite-gestures.js';
 import type { WebSocket } from 'ws';
 import type { DiagnosticLog } from './logs.js';
 import type { SessionController } from './controller.js';
@@ -27,6 +28,12 @@ interface Connection {
   firmware: string | null;
   /** Annulation d’écho annoncée par le satellite : pas de semi-duplex. */
   echoCancelled: boolean;
+  /** Le satellite sait sonner lui-même (« features » : « ring »). */
+  rings: boolean;
+  /** Dernier état de sonnerie envoyé : « start » avec la sonnerie, ou null. */
+  ringing: string | null;
+  gestures: boolean;
+  micToggle: boolean;
   muted: boolean;
   listening: boolean | null;
   alive: boolean;
@@ -42,6 +49,7 @@ interface Connection {
 }
 
 export interface SatelliteStatus {
+  gestures?: boolean;
   online: boolean;
   firmware: string | null;
   muted: boolean;
@@ -63,6 +71,17 @@ function settingsMessage(satellite: Satellite) {
   };
 }
 
+/** Ce que le satellite doit savoir des alarmes, fourni par le serveur une fois tout créé. */
+export interface SatelliteAlarms {
+  /** Ce qui sonne sur ce satellite ; null : rien. */
+  ringingOn(satelliteId: string): { soft: boolean } | null;
+  sound(): string;
+  /** Bouton du satellite : arrêter ce qui y sonne. */
+  stopOn(satelliteId: string): number;
+  /** Un satellite qui sait sonner arrive ou part : ses échéances changent d’appareil. */
+  targetsChanged(): void;
+}
+
 const object = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 
@@ -71,10 +90,22 @@ const object = (value: unknown): Record<string, unknown> =>
  * l’arbitrage commun avec le miroir. Le son n’est demandé que pendant que la veille écoute.
  */
 export class SatelliteHub {
+  private gestureHandler?: (id: string, gesture: Gesture, current: () => boolean) => Promise<void>;
+  onGesture(handler: (id: string, gesture: Gesture, current: () => boolean) => Promise<void>) {
+    this.gestureHandler = handler;
+  }
+  mute(id: string): boolean {
+    const connection = this.connections.get(id);
+    if (!connection?.firmware || !connection.micToggle || connection.socket.readyState !== 1)
+      return false;
+    this.send(connection, { type: 'mute', muted: true });
+    return true;
+  }
   private connections = new Map<string, Connection>();
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private unsubscribe: () => void;
   private disposed = false;
+  private alarms: SatelliteAlarms | null = null;
   constructor(
     private readonly deps: {
       store: SatelliteStore;
@@ -105,8 +136,43 @@ export class SatelliteHub {
           firmware: connection.firmware,
           muted: connection.muted,
           aec: connection.echoCancelled,
+          ...(connection.gestures ? { gestures: true } : {}),
         }
       : { online: false, firmware: null, muted: false, aec: false };
+  }
+
+  attachAlarms(alarms: SatelliteAlarms): void {
+    this.alarms = alarms;
+    alarms.targetsChanged();
+  }
+
+  /** Satellite connecté qui sait sonner. */
+  rings(id: string): boolean {
+    const connection = this.connections.get(id);
+    return !!connection?.firmware && connection.rings;
+  }
+
+  /**
+   * Sonne tant qu’une échéance de ce satellite sonne et qu’aucune conversation ne s’y tient :
+   * sa conversation coupe la sonnerie, comme sur le miroir.
+   */
+  syncRing(): void {
+    if (!this.alarms) return;
+    for (const connection of this.connections.values()) {
+      if (!connection.firmware || !connection.rings) continue;
+      const ringing =
+        connection.conversation === 'idle' ? this.alarms.ringingOn(connection.satellite.id) : null;
+      const sound = ringing ? this.alarms.sound() : null;
+      const next = ringing ? `${sound}:${ringing.soft}` : null;
+      if (next === connection.ringing) continue;
+      connection.ringing = next;
+      this.send(
+        connection,
+        ringing
+          ? { type: 'ring', state: 'start', sound, soft: ringing.soft }
+          : { type: 'ring', state: 'stop' },
+      );
+    }
   }
 
   connect(socket: WebSocket, satellite: Satellite): void {
@@ -117,6 +183,10 @@ export class SatelliteHub {
       streamId: randomUUID(),
       firmware: null,
       echoCancelled: false,
+      rings: false,
+      ringing: null,
+      gestures: false,
+      micToggle: false,
       muted: false,
       listening: null,
       alive: true,
@@ -144,6 +214,40 @@ export class SatelliteHub {
         return;
       }
       if (!connection.firmware) return this.hello(connection, message);
+      if (message.type === 'ring' && message.action === 'stop') {
+        // Bouton du satellite pendant qu’il sonne.
+        const stopped = this.alarms?.stopOn(satellite.id) ?? 0;
+        this.deps.logs.write('info', 'alarms', 'Sonnerie arrêtée sur le satellite', {
+          satellite: satellite.name,
+          stopped,
+        });
+      } else if (message.type === 'session' && message.action === 'end') {
+        // Bouton du satellite pendant sa conversation : la fermer, comme « Arrêter la session ».
+        const session = this.deps.controller.sessionState();
+        if (
+          session.satellite?.id === satellite.id &&
+          (session.phase === 'connecting' || session.phase === 'ready')
+        ) {
+          this.deps.controller.close('Fin de conversation au bouton du satellite.');
+          this.deps.controller.publish();
+          this.deps.logs.write('info', 'session', 'Conversation fermée au bouton du satellite', {
+            satellite: satellite.name,
+          });
+        }
+      }
+      if (
+        message.type === 'gesture' &&
+        connection.gestures &&
+        GESTURES.includes(message.gesture as Gesture)
+      ) {
+        void this.gestureHandler?.(
+          satellite.id,
+          message.gesture as Gesture,
+          () => this.connections.get(satellite.id) === connection && socket.readyState === 1,
+        ).catch(() => {});
+        return;
+      }
+
       if (message.type === 'mic' && typeof message.muted === 'boolean') {
         connection.muted = message.muted;
         this.deps.logs.write('info', 'local', 'Micro du satellite', {
@@ -183,6 +287,12 @@ export class SatelliteHub {
   play(satelliteId: string, pcm: Buffer): void {
     const connection = this.connections.get(satelliteId);
     if (connection?.conversation !== 'ready' || connection.socket.readyState !== 1) return;
+    // Même borne que la lecture du miroir : un satellite qui ne lit plus (Wi-Fi saturé, carte
+    // figée) ferait grossir la file d’envoi en mémoire tant que Cornelius parle.
+    if (connection.socket.bufferedAmount > 256_000) {
+      connection.socket.close(1013, 'Lecture audio trop lente.');
+      return;
+    }
     connection.socket.send(pcm);
   }
 
@@ -213,7 +323,11 @@ export class SatelliteHub {
       typeof message.firmware !== 'string' ||
       message.firmware.length < 1 ||
       message.firmware.length > 32 ||
-      (message.aec !== undefined && typeof message.aec !== 'boolean')
+      (message.aec !== undefined && typeof message.aec !== 'boolean') ||
+      (message.features !== undefined &&
+        (!Array.isArray(message.features) ||
+          message.features.length > 16 ||
+          message.features.some((feature) => typeof feature !== 'string')))
     )
       return socket.close(
         1008,
@@ -226,11 +340,16 @@ export class SatelliteHub {
     if (!this.startWake(connection)) return socket.close(1008, 'Écoute du mot d’appel saturée.');
     connection.firmware = message.firmware;
     connection.echoCancelled = message.aec === true;
+    connection.rings = Array.isArray(message.features) && message.features.includes('ring');
+    connection.gestures = Array.isArray(message.features) && message.features.includes('gestures');
+    connection.micToggle =
+      Array.isArray(message.features) && message.features.includes('mic_toggle');
     this.deps.store.seen(satellite.id);
     this.deps.logs.write('info', 'local', 'Satellite connecté', {
       satellite: satellite.name,
       firmware: message.firmware,
       aec: connection.echoCancelled,
+      rings: connection.rings,
     });
     this.send(connection, {
       type: 'welcome',
@@ -238,9 +357,12 @@ export class SatelliteHub {
       id: satellite.id,
       name: satellite.name,
       volume: satellite.volume,
+      // Ce que le serveur sait faire : le firmware n’y lie le bouton qu’après cette annonce.
+      features: ['session_end'],
     });
     this.send(connection, settingsMessage(satellite));
     this.sync();
+    if (connection.rings) this.alarms?.targetsChanged();
   }
 
   private audio(connection: Connection, data: unknown) {
@@ -289,6 +411,7 @@ export class SatelliteHub {
       id: connection.satellite.id,
       name: connection.satellite.name,
       profileId: connection.satellite.profileId,
+      silenceCloseMs: connection.satellite.silenceCloseMs,
     });
     this.deps.logs.write('info', 'local', 'Mot d’appel entendu par un satellite', {
       satellite: connection.satellite.name,
@@ -317,6 +440,7 @@ export class SatelliteHub {
         this.send(connection, { type: 'listen', enabled: listening });
       }
     }
+    this.syncRing();
   }
 
   /** Flux de veille du satellite dans la perception, avec son propre état openWakeWord. */
@@ -384,6 +508,8 @@ export class SatelliteHub {
     if (!connection.firmware) return;
     this.deps.controller.satelliteGone(connection.satellite.id);
     this.deps.store.seen(connection.satellite.id);
+    // Ce qui sonnait ici retombe sur le miroir.
+    if (connection.rings) this.alarms?.targetsChanged();
     this.deps.logs.write('info', 'local', 'Satellite déconnecté', {
       satellite: connection.satellite.name,
     });

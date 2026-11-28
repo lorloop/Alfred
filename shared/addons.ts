@@ -5,6 +5,8 @@
  * Contrat gelé : toute évolution incompatible incrémente `apiVersion`.
  */
 
+import { stripAccents } from './text.js';
+
 export type AddonScope = { kind: 'household'; userId: null } | { kind: 'user'; userId: string };
 
 export interface AddonInstance {
@@ -50,10 +52,12 @@ export interface ModuleCard {
   addonId: string;
   instanceRef: string | null;
   title: string;
+  /** Icône de la valeur principale (`cardIcons`), facultative. */
+  icon?: CardIcon;
   primaryValue: string | null;
   subtitle: string | null;
   description: string | null;
-  items: { label: string; value: string }[];
+  items: CardItem[];
   sources: string[];
   snapshotId: string;
   stale: boolean;
@@ -80,6 +84,12 @@ export interface AddonHttpResponse {
   headers: Record<string, string>;
   text(): string;
   json(): unknown;
+  /**
+   * Corps brut, sans décodage : pour un format binaire (protobuf GTFS-RT, image, archive) que
+   * `text()` abîmerait. Une copie : la modifier ne touche ni le cache ni les autres lecteurs.
+   * Un module qui s'en sert déclare le `minCoreVersion` qui l'apporte.
+   */
+  bytes(): Uint8Array;
   /** Vrai si le corps a été coupé à `maxBytes` : la fin manque. */
   truncated?: boolean;
   /** Adresse finale, après les redirections suivies. */
@@ -131,8 +141,37 @@ export interface AddonCollectContext<
    * seulement quand le modèle en donne au moins un : la lecture est alors à la demande.
    */
   args?: Record<string, AddonArgumentValue>;
+  /**
+   * Présent (`true`) quand l'outil appelé déclare `play` : la lecture doit rendre une demande
+   * de lecture (`playback`). Absent pour **Tester**, l'affichage et les autres outils.
+   */
+  play?: true;
   /** Fuseau horaire du foyer (IANA, par exemple « Europe/Paris »). */
   timeZone: string;
+}
+
+/**
+ * Demande de lecture rendue par la collecte d'un outil `play` (Cornelius 0.4.1) : le cœur la
+ * contrôle, relaie le flux et le joue sur le miroir. Arrêt, reprise et volume appartiennent
+ * au cœur (outil `player__control`), pas au module.
+ */
+export interface AddonPlayback {
+  /**
+   * Flux audio direct en https (MP3, AAC, Ogg, Opus), 2 000 caractères au plus, sans
+   * identifiants. Ni liste de lecture (m3u, pls) ni HLS : le module la résout lui-même.
+   */
+  url: string;
+  /** Ce qui joue, 1 à 80 caractères (« France Inter »). */
+  title: string;
+  /** Précision, `null` ou 1 à 120 caractères (« En direct », titre d'un épisode). */
+  subtitle: string | null;
+  /** Logo https (PNG, JPEG, WebP ou GIF, 512 Kio au plus), ou `null`. */
+  imageUrl: string | null;
+  /**
+   * `live` : flux sans fin (radio), baissé pendant une conversation puis rétabli.
+   * `file` : fichier qui se termine (podcast, son), mis en pause puis repris.
+   */
+  kind: 'live' | 'file';
 }
 
 export interface AddonCollection<TData extends Record<string, unknown> = Record<string, unknown>> {
@@ -148,6 +187,8 @@ export interface AddonCollection<TData extends Record<string, unknown> = Record<
   /** Fraîcheur propre au module, bornée par le cœur (5 secondes à 24 heures). */
   freshMs?: number;
   cacheKey?: string;
+  /** Demande de lecture : lue seulement pour un outil `play`, ignorée sinon. */
+  playback?: AddonPlayback;
 }
 
 export interface AddonPresentContext {
@@ -159,10 +200,12 @@ export interface AddonPresentContext {
 
 export interface AddonPresentation {
   title: string;
+  /** Icône de la valeur principale (`cardIcons`), facultative. */
+  icon?: CardIcon;
   primaryValue: string | null;
   subtitle: string | null;
   description: string | null;
-  items: { label: string; value: string }[];
+  items: CardItem[];
   /** Faits courts destinés à l'oral. */
   summary: string;
   sources?: string[];
@@ -174,9 +217,11 @@ export interface AddonAmbientPresentation {
   showCollectedAt?: boolean;
   layout: 'metric' | 'list';
   title: string;
+  /** Icône de la valeur (`cardIcons`), facultative. */
+  icon?: CardIcon;
   value: string | null;
   subtitle: string | null;
-  items: { label: string; value: string }[];
+  items: CardItem[];
   /**
    * Instant (ISO 8601) où cette présentation cesse d'être juste sans nouvelle collecte :
    * 17 h pour « ce soir », la fin d'un rendez-vous, minuit. Le cœur la recalcule alors, sans
@@ -213,6 +258,12 @@ export interface AddonToolDefinition {
    * argument est une lecture à la demande : ni cache, ni repli, ni enregistrement.
    */
   arguments?: Record<string, AddonToolArgument>;
+  /**
+   * Extension compatible v1 (Cornelius 0.4.1) : outil de lecture (« mets France Inter »).
+   * Lecture à la demande ; `collect` reçoit `context.play` et peut rendre `playback`, que le
+   * cœur joue sur le miroir à la place de la carte du module.
+   */
+  play?: true;
 }
 
 export type AddonArgumentValue = string | number | boolean;
@@ -264,6 +315,49 @@ export const addonIcons = [
 ] as const;
 
 export type AddonIcon = (typeof addonIcons)[number];
+
+/**
+ * Icônes des cartes du miroir et de l'affichage permanent (noms Lucide) : météo et alertes.
+ * Liste fermée, comme celle de l'administration : un nom inconnu rend la carte non conforme.
+ * Un module qui s'en sert déclare le `minCoreVersion` qui l'apporte, ou vérifie que
+ * `cardIcons` existe avant d'envoyer une icône.
+ */
+export const cardIcons = [
+  'cloud',
+  'cloud-drizzle',
+  'cloud-fog',
+  'cloud-hail',
+  'cloud-lightning',
+  'cloud-moon',
+  'cloud-moon-rain',
+  'cloud-rain',
+  'cloud-snow',
+  'cloud-sun',
+  'cloud-sun-rain',
+  'droplets',
+  'haze',
+  'moon',
+  'snowflake',
+  'sun',
+  'sunrise',
+  'sunset',
+  'thermometer',
+  'thermometer-snowflake',
+  'thermometer-sun',
+  'tornado',
+  'triangle-alert',
+  'umbrella',
+  'wind',
+] as const;
+
+export type CardIcon = (typeof cardIcons)[number];
+
+/** Ligne d'une carte : libellé, valeur et, facultative, une icône devant le libellé. */
+export interface CardItem {
+  label: string;
+  value: string;
+  icon?: CardIcon;
+}
 
 /**
  * Présentation du module dans l'administration, facultative : sans elle, le module prend
@@ -343,6 +437,12 @@ export interface AddonSecretRequirement {
   url?: string;
   /** Précision courte affichée entre parenthèses, par exemple « gratuit ». */
   note?: string;
+  /**
+   * Le module fonctionne sans ce jeton, avec moins de fonctions (temps réel, avis…). Absent,
+   * il est proposé sans bloquer « Ajouter une source » ; `context.secret()` rend `undefined`.
+   * Un cœur antérieur à 0.4.1 ignore ce champ et traite le jeton comme requis.
+   */
+  optional?: boolean;
 }
 
 export interface AddonDefinition<
@@ -393,6 +493,34 @@ export interface ToolResult {
   error: { code: string; message: string; retryable: boolean } | null;
 }
 
+/** Résultat d'outil complet : seuls l'état et le résumé sont obligatoires. */
+export function toolResult(
+  status: ToolResult['status'],
+  summary: string,
+  extra: Partial<ToolResult> = {},
+): ToolResult {
+  return {
+    schemaVersion: 1,
+    status,
+    result: null,
+    snapshotId: null,
+    actionRunId: null,
+    summary,
+    error: null,
+    ...extra,
+  };
+}
+
+/** Échec d'outil ; le message d'erreur reprend le résumé s'il n'est pas précisé. */
+export function toolFailure(
+  summary: string,
+  code = 'unavailable',
+  retryable = false,
+  message = summary,
+): ToolResult {
+  return toolResult('failed', summary, { error: { code, message, retryable } });
+}
+
 export interface HttpActionDefinition {
   id: string;
   ref: string;
@@ -439,9 +567,7 @@ const ligatures: Record<string, string> = { œ: 'oe', æ: 'ae', ø: 'o', ß: 'ss
  * remplacé par un tiret. « Entrée principale » devient « entree-principale ».
  */
 export function refFromText(value: string): string {
-  return value
-    .normalize('NFD')
-    .replace(/\p{M}+/gu, '')
+  return stripAccents(value)
     .toLowerCase()
     .replace(/[œæøßđł]/gu, (letter) => ligatures[letter] ?? '-')
     .replace(/[^a-z0-9_-]+/gu, '-')

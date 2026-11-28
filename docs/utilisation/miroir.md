@@ -26,7 +26,7 @@ La disposition exacte dépend de l’orientation de l’écran (voir [Portrait e
 
 ### L’orbe
 
-L’orbe montre l’état de Cornelius d’un coup d’œil. Sa taille se règle dans l’administration, rubrique « Personnaliser Cornelius » (« Taille de l’orbe »).
+L’orbe montre l’état de Cornelius d’un coup d’œil. Sa taille se règle dans l’administration, rubrique « Orbe et écran de veille » (« Taille de l’orbe »).
 
 | Ce que fait l’orbe | Ce que cela veut dire |
 |---|---|
@@ -79,6 +79,14 @@ Quand une réponse contient une date, un chiffre, une liste ou une comparaison, 
 
 Une carte s’efface d’elle-même au bout d’une minute environ, et toutes disparaissent à la fin de la conversation ou quand la personne change. Une carte personnelle ne s’affiche que pour la personne à qui elle est destinée.
 
+### Ce qui sonne
+
+Un réveil, un minuteur ou un rappel qui arrive s’affiche en ambre au-dessus de l’orbe, l’écran de veille se retire et le miroir sonne, de plus en plus fort, une fois la voix activée. Ouvrir une conversation coupe le son : Cornelius annonce ce qui sonne, et « arrête » ou « encore dix minutes » y répondent. Au-dessus des informations permanentes, un bandeau montre aussi le minuteur en cours avec son compte à rebours, le prochain réveil et les pense-bêtes du jour. Voir [Les alarmes et les rappels](../fonctionnalites/alarmes-et-rappels.md).
+
+### Ce qui joue
+
+Quand un module fait écouter une radio, un podcast ou un son (« mets France Inter »), un bandeau en haut de l’écran montre ce qui joue : le logo, l’état (« En direct », « Son baissé », « En pause »), le titre et un bouton **Arrêter**. Pendant une conversation, le son baisse quand Cornelius écoute et se coupe quand il parle ; un podcast se met en pause puis reprend. « Arrête la musique », « remets la radio » ou « plus fort » le commandent à la voix. Voir [Le lecteur audio](../fonctionnalites/lecteur-audio.md).
+
 ### Les informations permanentes
 
 En haut de l’écran, des informations restent visibles sans rien demander : l’heure, la météo, les prochains passages d’une ligne de transport. Elles ne demandent ni micro, ni conversation, ni OpenAI, et ne font jamais parler Cornelius.
@@ -105,7 +113,9 @@ Les prénoms des personnes reconnues sont donc visibles par tous ceux qui voient
 
 ### L’écran de veille
 
-Plutôt que de rester noir, le miroir peut afficher des peintures et vos photos quand personne n’est devant lui, comme un cadre d’art. Il est désactivé par défaut ; il s’active et se remplit dans l’administration, rubrique « Écran de veille ».
+La source peut aussi être un [album Google Photos partagé](../fonctionnalites/google-photos.md), choisi dans l’administration. Les photos sont chargées depuis Google et le contenu de l’album est relu périodiquement. Cette connexion expérimentale demande Internet et ne prend pas en charge la pagination des grands albums.
+
+Plutôt que de rester noir, le miroir peut afficher des peintures et vos photos quand personne n’est devant lui, comme un cadre d’art. Il est désactivé par défaut ; il s’active et se remplit dans l’administration, rubrique « Orbe et écran de veille ».
 
 - **Quand.** Les images arrivent après un délai sans personne devant le miroir (30 s par défaut), sans conversation ni carte affichée. Elles changent à intervalle régulier (toutes les 5 minutes par défaut), par un long fondu, dans un ordre mélangé.
 - **Ce qui fait revenir l’orbe.** Au choix : « Au moindre mouvement » (par défaut), dès qu’une personne passe, ou « Selon le réveil de Cornelius ». Dans ce second cas, l’écran de veille suit ce qui ouvre la conversation (rubrique « Quand il écoute ») : une personne qui se présente, une personne qui regarde le miroir, ou le mot « Cornelius ». Quelqu’un qui passe sans regarder, ou sans appeler, laisse l’image en place. Si l’ouverture est réservée aux membres du foyer, seule une personne reconnue réveille l’orbe. Une conversation qui s’ouvre le fait toujours revenir.
@@ -150,7 +160,7 @@ Ce qui ouvre la conversation se règle dans l’administration, rubrique « Quan
 - **À l’ouverture.** Le miroir peut jouer un son court. Si Cornelius vous reconnaît, il vous accueille par défaut d’un « Bonjour » suivi de votre prénom.
 - **Parler.** Parlez normalement, sans mot magique. Cornelius répond à voix haute et affiche une carte quand c’est utile. Il est réglé pour ignorer la télévision, la musique ou une conversation voisine, et ne répondre que si on s’adresse à lui.
 - **Interrompre.** Parlez pendant qu’il répond : il s’arrête et vous écoute.
-- **Terminer.** La conversation se ferme quand vous partez, quand vous détournez le regard (si c’est le regard qui l’ouvre, après 8 secondes par défaut), après un silence si la « Fin de parole » est réglée, ou depuis l’administration avec « Arrêter la session ». Avec « Cornelius » ouvert à tout le monde, seuls le silence et l’administration la terminent, car la présence ne compte pas dans ce mode.
+- **Terminer.** La conversation se ferme quand vous partez, quand vous détournez le regard (si c’est le regard qui l’ouvre, après 8 secondes par défaut), après un silence si la « Fin de parole » est réglée, dès la première réponse si « Fermer après la première réponse » est cochée, ou depuis l’administration avec « Arrêter la session ». Avec « Cornelius » ouvert à tout le monde, seuls le silence et l’administration la terminent, car la présence ne compte pas dans ce mode.
 - **Reprendre.** Regardez à nouveau le miroir, éloignez-vous puis revenez, ou dites « Cornelius » si c’est lui qui ouvre la conversation.
 
 ## Plusieurs personnes et vie privée

@@ -6,20 +6,12 @@ import type {
   Profile,
   StateEvent,
 } from '../../shared/types';
-import { origin, screenshots } from './env';
+import { login, origin, screenshots } from './env';
 
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
   'base64',
 );
-
-async function login(page: Page) {
-  await page.goto('/admin');
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
-}
 
 async function createProfile(page: Page, name: string): Promise<Profile> {
   const response = await page.request.post('/api/admin/profiles', {
@@ -215,7 +207,7 @@ test('nouvelle personne : souvenirs autorisés ou non, et nom déjà pris refus�
   await login(page);
   await page.getByRole('button', { name: 'Le foyer et les visages', exact: true }).click();
   const memoryConsent = page.getByLabel(
-    'Laisser Cornelius retenir des souvenirs pour cette personne (extraits par le fournisseur vocal choisi après la conversation)',
+    'Laisser Cornelius retenir des souvenirs pour cette personne (extraits par le fournisseur mémoire choisi après la conversation)',
   );
   await expect(memoryConsent).toBeChecked();
   await expect(page.getByText(/Ni souvenir ni service externe/)).toHaveCount(0);

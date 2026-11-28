@@ -1,16 +1,12 @@
 import { expect, test } from '@playwright/test';
-import { origin, screenshots } from './env';
+import { login, origin, screenshots } from './env';
 import { withModuleTokens } from './module-tokens';
 
 test('les modules se filtrent par personne, se recherchent et gardent leurs favoris', async ({
   page,
 }) => {
   await withModuleTokens(page);
-  await page.goto('/admin');
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
+  await login(page, '/admin');
   // Connexion terminée avant la requête : sinon, lancé seul, le test crée le profil sans cookie.
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
   const result = await page.request.post('/api/admin/profiles', {
@@ -54,11 +50,7 @@ test('un jeton manquant est expliqué en tête du module et bloque l’ajout de 
   page,
 }) => {
   await withModuleTokens(page, false);
-  await page.goto('/admin');
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
+  await login(page, '/admin');
   await page.getByRole('button', { name: 'Modules', exact: true }).click();
   const weather = page
     .locator('[data-slot="card"]')
@@ -94,15 +86,43 @@ test('un jeton manquant est expliqué en tête du module et bloque l’ajout de 
   await expect(clock.getByText('Jeton manquant', { exact: true })).toHaveCount(0);
 });
 
+test('un jeton facultatif manquant est proposé sans bloquer l’ajout de source', async ({
+  page,
+}) => {
+  // Le catalogue déclare le jeton Météo Concept facultatif et absent.
+  await page.route('**/api/admin/addons', async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const response = await route.fetch();
+    const catalog = (await response.json()) as {
+      definitions?: { id: string; secrets?: { configured: boolean; optional?: boolean }[] }[];
+    };
+    for (const definition of catalog.definitions ?? [])
+      for (const secret of definition.secrets ?? []) {
+        secret.configured = definition.id !== 'weather';
+        secret.optional = definition.id === 'weather';
+      }
+    await route.fulfill({ response, json: catalog });
+  });
+  await login(page, '/admin');
+  await page.getByRole('button', { name: 'Modules', exact: true }).click();
+  const weather = page
+    .locator('[data-slot="card"]')
+    .filter({ has: page.locator('#module-weather') });
+  await expect(weather.getByText('Jeton manquant', { exact: true })).toHaveCount(0);
+  await page.locator('#module-weather > summary').click();
+  await expect(
+    weather.getByText(
+      'Ce module peut utiliser un jeton Météo Concept (gratuit). Il fonctionne sans, avec moins de fonctions. Collez-le ici : il est pris en compte tout de suite (ou ajoutez CORNELIUS_METEO_CONCEPT_TOKEN dans le fichier .env).',
+    ),
+  ).toBeVisible();
+  await expect(weather.getByRole('button', { name: 'Ajouter une source' })).toBeEnabled();
+});
+
 test('un réglage invalide est signalé sous son champ, en français, sans rien enregistrer', async ({
   page,
 }) => {
   await withModuleTokens(page);
-  await page.goto('/admin');
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
+  await login(page, '/admin');
   await page.getByRole('button', { name: 'Modules', exact: true }).click();
   let created = 0;
   await page.route('**/api/admin/addons/instances', async (route) => {
@@ -132,11 +152,7 @@ test('un réglage invalide est signalé sous son champ, en français, sans rien 
 test('une source sans identifiant reçoit celui de son nom et la page dit quoi prononcer', async ({
   page,
 }) => {
-  await page.goto('/admin');
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
+  await login(page, '/admin');
   const response = await page.request.post('/api/admin/addons/instances', {
     headers: { origin },
     data: {
@@ -194,11 +210,7 @@ test('un module refusé au démarrage est nommé en bas de la page, avec la rais
     ];
     await route.fulfill({ response, json: catalog });
   });
-  await page.goto('/admin');
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
+  await login(page, '/admin');
   await page.getByRole('button', { name: 'Modules', exact: true }).click();
   const note = page.getByRole('note', { name: 'Module non chargé' });
   await expect(note).toBeVisible();
@@ -209,11 +221,7 @@ test('les modules sont rangés en trois groupes et se trouvent sans accents, mot
   page,
 }) => {
   await withModuleTokens(page);
-  await page.goto('/admin');
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
+  await login(page, '/admin');
   await page.getByRole('button', { name: 'Modules', exact: true }).click();
   const daily = page.getByRole('region', { name: 'Au quotidien' });
   const home = page.getByRole('region', { name: 'Maison' });
@@ -227,7 +235,7 @@ test('les modules sont rangés en trois groupes et se trouvent sans accents, mot
     .locator('summary')
     .getByRole('heading', { level: 3 })
     .allTextContents();
-  expect(titles).toEqual(['Heure', 'Météo', 'Transports', 'Ragator']);
+  expect(titles).toEqual(['Heure', 'Météo', 'Transports', 'Ragator', 'Alarmes et rappels']);
   await page.screenshot({ path: `${screenshots}/admin-modules-groups.png`, fullPage: true });
 
   const search = page.getByLabel('Rechercher un module ou une source');
@@ -250,11 +258,7 @@ test('les modules sont rangés en trois groupes et se trouvent sans accents, mot
 test('formulaire de source : champs du module d’abord, interrupteurs et liste de fuseaux', async ({
   page,
 }) => {
-  await page.goto('/admin');
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
+  await login(page, '/admin');
   await page.getByRole('button', { name: 'Modules', exact: true }).click();
   await page.locator('#module-clock > summary').click();
   await page.getByRole('button', { name: 'Ajouter une source' }).click();
@@ -281,11 +285,7 @@ test('formulaire de source : champs du module d’abord, interrupteurs et liste 
 test('formulaire de source : listes déroulantes, choix facultatif et liste répétée', async ({
   page,
 }) => {
-  await page.goto('/admin');
-  await page
-    .getByLabel('Mot de passe administrateur')
-    .fill('admin-browser-test-only-credentials-1234');
-  await page.getByRole('button', { name: 'Ouvrir cet espace' }).click();
+  await login(page, '/admin');
   await page.getByRole('button', { name: 'Modules', exact: true }).click();
   // Module externe d'essai (tests/e2e/modules) : rangé dans « Maison » par son display.
   const home = page.getByRole('region', { name: 'Maison' });

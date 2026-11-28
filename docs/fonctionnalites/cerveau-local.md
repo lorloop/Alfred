@@ -11,12 +11,12 @@ Comme avec Mistral, le son du micro passe par le serveur Cornelius (PCM 16 kHz).
 3. **Réponse.** Le LLM (Qwen3.6…) reçoit la conversation et les mêmes outils que GPT-Live : modules, Home Assistant, agents Hermes, cartes, mémoire, e-mail. Les outils restent exécutés par Cornelius, avec les mêmes autorisations. Par défaut, la réflexion du modèle est coupée pour répondre vite (voir « Réflexion du LLM » plus bas).
 4. **Voix.** Chaque phrase de la réponse est synthétisée dès qu'elle est complète : la suivante se calcule pendant que la première est jouée.
 
-Après la conversation, les souvenirs sont extraits par le service « Mémoire » (le LLM par défaut).
+Après la conversation, les souvenirs sont extraits par le service « Mémoire » (le LLM par défaut). Avec le cerveau local, ce service passe avant le réglage **Extraction des souvenirs** de **Clés et accès** : les souvenirs ne partent pas chez OpenAI ou Mistral.
 
 ## Régler
 
-1. **Voix de Cornelius → Fournisseur de la conversation : « Local · LocalAI ».** Le choix est refusé tant que le LLM, l'écoute et la voix n'ont pas d'adresse et de modèle.
-2. **Carte « Cerveau local »** : une adresse et un modèle par service. **Tester** essaie chaque service avec les valeurs saisies, sans les enregistrer ; **Enregistrer** compte à la conversation suivante.
+1. **Voix et modèles → Voix de Cornelius → Fournisseur de la conversation : « Local · LocalAI ».** Le choix est refusé tant que le LLM, l'écoute et la voix n'ont pas d'adresse et de modèle.
+2. **Carte « Cerveau local »** (même rubrique) : une adresse et un modèle par service. **Tester** essaie chaque service avec les valeurs saisies, sans les enregistrer ; **Enregistrer** compte à la conversation suivante.
 
 ### Réflexion du LLM
 

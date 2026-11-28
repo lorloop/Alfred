@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { CircleAlert, House, RefreshCw } from 'lucide-react';
 import {
+  controlActions,
   isControllable,
   type HomeAssistantEntity,
   type HomeAssistantView,
@@ -16,8 +17,48 @@ import { plural } from './format';
 import { ConfirmAction, ModulePanel, SaveBar, SearchInput } from './shared';
 import type { RunAction } from './types';
 
-const stateLabel = (state: string) =>
-  ({ on: 'Allumé', off: 'Éteint', unavailable: 'Indisponible', unknown: 'Inconnu' })[state] ??
+const kindLabel = (entity: HomeAssistantEntity) =>
+  !isControllable(entity)
+    ? 'Lecture seule'
+    : entity.domain === 'scene'
+      ? 'Scène'
+      : entity.domain === 'script'
+        ? 'Script'
+        : entity.domain === 'input_boolean'
+          ? 'Mode'
+          : entity.domain === 'fan'
+            ? 'Ventilateur'
+            : entity.brightness
+              ? 'Luminosité réglable'
+              : 'Marche / arrêt';
+const actionLabel = (entity: HomeAssistantEntity, action: 'turn_on' | 'turn_off') =>
+  entity.domain === 'scene'
+    ? 'Activer'
+    : entity.domain === 'script'
+      ? action === 'turn_on'
+        ? 'Lancer'
+        : 'Arrêter'
+      : entity.domain === 'input_boolean'
+        ? action === 'turn_on'
+          ? 'Activer'
+          : 'Désactiver'
+        : action === 'turn_on'
+          ? 'Allumer'
+          : 'Éteindre';
+const stateLabel = (state: string, domain?: string) =>
+  (
+    ({
+      // Un script « on » est en cours d’exécution, un mode est activé.
+      script: { on: 'En cours', off: 'Arrêté' },
+      input_boolean: { on: 'Activé', off: 'Désactivé' },
+    }) as Record<string, Record<string, string>>
+  )[domain ?? '']?.[state] ??
+  (
+    { on: 'Allumé', off: 'Éteint', unavailable: 'Indisponible', unknown: 'Inconnu' } as Record<
+      string,
+      string
+    >
+  )[state] ??
   state;
 
 /** État lisible d’un capteur : unité, heure de fin d’un horodatage ou d’une minuterie. */
@@ -82,7 +123,12 @@ export function HomeAssistantSettings({
   const changes =
     selected.filter((id) => !saved.includes(id)).length +
     saved.filter((id) => !selected.includes(id)).length;
+  // Vrai dès qu’une lecture a rempli le formulaire : avant cela, une relecture périodique
+  // réussie tient lieu de première lecture.
+  const loaded = useRef(false);
   const accept = (next: HomeAssistantView) => {
+    loaded.current = true;
+    setLoadError('');
     setView(next);
     setUrl(next.url);
     setToken('');
@@ -95,10 +141,11 @@ export function HomeAssistantSettings({
     api
       .homeAssistant()
       .then((next) => {
-        if (active) accept(next);
+        // Une relecture périodique a pu aboutir avant : la saisie commencée depuis reste.
+        if (active && !loaded.current) accept(next);
       })
       .catch((error) => {
-        if (active) setLoadError(errorMessage(error));
+        if (active && !loaded.current) setLoadError(errorMessage(error));
       });
     return () => {
       active = false;
@@ -115,7 +162,11 @@ export function HomeAssistantSettings({
       api
         .homeAssistant()
         .then((next) => {
-          if (active) newest(next);
+          if (!active) return;
+          // Première lecture échouée : celle-ci remplit l’adresse et la révision, et efface
+          // l’erreur ; sans cela les enregistrements partiraient avec la révision 0.
+          if (!loaded.current) accept(next);
+          else newest(next);
         })
         .catch(() => {});
     }, 3000);
@@ -124,7 +175,10 @@ export function HomeAssistantSettings({
       clearInterval(timer);
     };
   }, [open, hidden]);
-  const setAccess = (patch: { enabled?: boolean; knownPeopleOnly?: boolean }, label: string) =>
+  const setAccess = (
+    patch: { enabled?: boolean; knownPeopleOnly?: boolean; climateControl?: boolean },
+    label: string,
+  ) =>
     void run(
       label,
       async () => {
@@ -138,7 +192,10 @@ export function HomeAssistantSettings({
   const entities =
     view?.entities.filter(
       (entity) =>
-        (!selectedOnly || selected.includes(entity.id)) &&
+        // Les nouveaux appareils restent visibles : le bandeau invite à les examiner.
+        (!selectedOnly ||
+          selected.includes(entity.id) ||
+          !!view.newEntities?.includes(entity.id)) &&
         (kind === 'all' || (kind === 'devices') === isControllable(entity)) &&
         (entity.name + ' ' + entity.id + ' ' + (entity.aliases ?? []).join(' '))
           .toLocaleLowerCase('fr')
@@ -267,9 +324,9 @@ export function HomeAssistantSettings({
               <div className="space-y-1">
                 <Label htmlFor="ha-enabled">Autoriser Cornelius à utiliser la sélection</Label>
                 <p className="text-xs text-muted-foreground">
-                  Cornelius allume ou éteint les lumières et prises cochées, et lit les capteurs
-                  cochés (« quelle température dans la chambre ? »). Les capteurs ne sont jamais
-                  commandés.
+                  Cornelius commande les appareils cochés (lumières, prises, modes, ventilateurs,
+                  scripts et scènes) et lit les capteurs cochés (« quelle température dans la
+                  chambre ? »). Les capteurs ne sont jamais commandés.
                 </p>
               </div>
               <Switch
@@ -303,6 +360,28 @@ export function HomeAssistantSettings({
                     knownPeopleOnly
                       ? 'Home Assistant est réservé aux personnes reconnues.'
                       : 'Home Assistant est ouvert à toute personne devant le miroir.',
+                  )
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <div className="space-y-1">
+                <Label htmlFor="ha-climate-control">Régler les thermostats</Label>
+                <p className="text-xs text-muted-foreground">
+                  {view.climateControl
+                    ? 'Cornelius peut changer la consigne des thermostats cochés (« mets le bureau à 20 degrés »), dans leur plage. Il ne change jamais leur mode.'
+                    : 'Désactivé : les thermostats cochés sont seulement lus.'}
+                </p>
+              </div>
+              <Switch
+                id="ha-climate-control"
+                checked={view.climateControl}
+                onCheckedChange={(climateControl) =>
+                  setAccess(
+                    { climateControl },
+                    climateControl
+                      ? 'Cornelius peut régler les thermostats cochés.'
+                      : 'Les thermostats cochés sont seulement lus.',
                   )
                 }
               />
@@ -358,6 +437,18 @@ export function HomeAssistantSettings({
               placeholder="Salon, lampe, prise, lave-linge, température…"
             />
           </div>
+          {!!view.newEntities?.length && (
+            <p className="text-sm" role="status">
+              {plural(
+                view.newEntities.length,
+                'nouvel appareil dans Home Assistant',
+                'nouveaux appareils dans Home Assistant',
+              )}{' '}
+              depuis le dernier choix des appareils : cochez ceux que Cornelius doit utiliser, puis
+              enregistrez la sélection. Ils sont marqués « Nouveau » dans la liste, même avec «
+              Afficher uniquement la sélection ».
+            </p>
+          )}
           <p className="text-sm text-muted-foreground">
             {plural(selected.length, 'appareil sélectionné', 'appareils sélectionnés')} sur{' '}
             {view.entities.length.toLocaleString('fr-FR')} ·{' '}
@@ -400,58 +491,62 @@ export function HomeAssistantSettings({
                     onChange={(event) => toggle(entity.id, event.target.checked)}
                   />
                   <span className="min-w-0">
-                    <span className="block text-sm font-medium">{entity.name}</span>
+                    <span className="block text-sm font-medium">
+                      {entity.name}
+                      {view.newEntities?.includes(entity.id) && (
+                        <span className="ml-2 rounded bg-secondary px-1.5 py-0.5 text-xs font-normal">
+                          Nouveau
+                        </span>
+                      )}
+                    </span>
                     {!!entity.aliases?.length && (
                       <span className="block text-xs text-muted-foreground">
                         Autres noms : {entity.aliases.join(', ')}
                       </span>
                     )}
                     <span className="block text-xs wrap-anywhere text-muted-foreground">
-                      {entity.id} ·{' '}
-                      {!isControllable(entity)
-                        ? 'Lecture seule'
-                        : entity.brightness
-                          ? 'Luminosité réglable'
-                          : 'Marche / arrêt'}
+                      {entity.id} · {kindLabel(entity)}
                     </span>
                   </span>
                 </label>
                 <span className="text-sm text-muted-foreground">
-                  {isControllable(entity) ? stateLabel(entity.state) : sensorLabel(entity)}
+                  {entity.domain === 'scene'
+                    ? ''
+                    : isControllable(entity)
+                      ? stateLabel(entity.state, entity.domain)
+                      : sensorLabel(entity)}
                   {isControllable(entity) && entity.state === 'on' && entity.brightnessPct !== null
                     ? ' · ' + entity.brightnessPct + ' %'
                     : ''}
                 </span>
-                {(isControllable(entity) ? (['turn_on', 'turn_off'] as const) : []).map(
-                  (action) => (
-                    <Button
-                      key={action}
-                      size="sm"
-                      variant="outline"
-                      aria-label={(action === 'turn_on' ? 'Allumer ' : 'Éteindre ') + entity.name}
-                      onClick={() =>
-                        void run(
-                          (action === 'turn_on' ? 'Allumer' : 'Éteindre') +
-                            ' « ' +
-                            entity.name +
-                            ' » : commande envoyée.',
-                          async () => {
-                            const result = await api.controlHomeAssistant({
-                              entityId: entity.id,
-                              action,
-                              brightnessPct: null,
-                            });
-                            if (result.status !== 'succeeded') throw new Error(result.summary);
-                            await refreshView();
-                          },
-                          { key: 'home-assistant-control-' + entity.id, payload: action },
-                        )
-                      }
-                    >
-                      {action === 'turn_on' ? 'Allumer' : 'Éteindre'}
-                    </Button>
-                  ),
-                )}
+                {controlActions(entity).map((action) => (
+                  <Button
+                    key={action}
+                    size="sm"
+                    variant="outline"
+                    aria-label={actionLabel(entity, action) + ' ' + entity.name}
+                    onClick={() =>
+                      void run(
+                        actionLabel(entity, action) +
+                          ' « ' +
+                          entity.name +
+                          ' » : commande envoyée.',
+                        async () => {
+                          const result = await api.controlHomeAssistant({
+                            entityId: entity.id,
+                            action,
+                            brightnessPct: null,
+                          });
+                          if (result.status !== 'succeeded') throw new Error(result.summary);
+                          await refreshView();
+                        },
+                        { key: 'home-assistant-control-' + entity.id, payload: action },
+                      )
+                    }
+                  >
+                    {actionLabel(entity, action)}
+                  </Button>
+                ))}
               </div>
             ))}
             {!entities.length && (

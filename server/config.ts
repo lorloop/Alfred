@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import { liveBaseUrlError, normalizeLiveBaseUrl } from '../shared/live-endpoint.js';
 import type { MachineStatus } from '../shared/types.js';
 import { externalAddonsRoot } from './addons/registry.js';
 import { detectMachine } from './machine.js';
@@ -12,11 +13,30 @@ export interface AppConfig {
   openaiKey?: string;
   perceptionToken?: string;
   imageGenerationToken?: string;
+  /**
+   * Jeton des déclencheurs externes (CORNELIUS_TRIGGER_TOKEN) : Home Assistant, baguette ou
+   * bouton démarrent une conversation par POST /api/trigger/start. Absent, la route est fermée.
+   */
+  triggerToken?: string;
+  /**
+   * Adresse de base de l’API Live (CORNELIUS_LIVE_BASE_URL), https://api.openai.com/v1 par
+   * défaut : un serveur compatible (réseau local) peut remplacer OpenAI pour la conversation.
+   */
+  liveBaseUrl?: string;
   loginRateLimit?: number;
   meteoConceptToken?: string;
   primApiKey?: string;
   /** Dépôt des modules externes (CORNELIUS_MODULES_DIR) ; absent, aucun n'est chargé. */
   modulesDir?: string;
+  /**
+   * Modules installés depuis l'administration (CORNELIUS_MANAGED_MODULES_DIR, data/modules par
+   * défaut) : dépôts téléchargés et liste des modules choisis. Absent, le catalogue est fermé.
+   */
+  managedModulesDir?: string;
+  /** Mises à jour de Cornelius faites par une autre installation (application Home Assistant). */
+  updatesManagedExternally?: boolean;
+  /** Recherche quotidienne des mises à jour, désactivée par défaut (CORNELIUS_UPDATE_CHECK=1). */
+  autoUpdateCheck?: boolean;
   /** Fuseau horaire du foyer donné aux modules (CORNELIUS_TIMEZONE, Europe/Paris par défaut). */
   timeZone?: string;
   /** Accès depuis les autres appareils du réseau local (HTTPS), en plus de la machine. */
@@ -35,10 +55,41 @@ export interface AppConfig {
   tlsKeyFingerprint?: string;
   /** Machine détectée ; absente (tests), elle compte comme un PC sans restriction. */
   machine?: MachineStatus;
+  /**
+   * Un superviseur relance le serveur quand il s’arrête : systemd (INVOCATION_ID) ou
+   * CORNELIUS_SUPERVISED=1 (add-on Home Assistant). Un redémarrage n’a alors qu’à quitter.
+   */
+  supervised?: boolean;
+  /**
+   * Un appel venu de 127.0.0.1 compte comme l’ordinateur du miroir (miroir sans autorisation,
+   * mot de passe par défaut accepté) ; vrai par défaut. CORNELIUS_TRUST_LOOPBACK=0 quand la
+   * boucle locale est partagée avec d’autres programmes (add-on Home Assistant sur le réseau de
+   * l’hôte) : 127.0.0.1 a alors les droits d’un appareil du réseau local, et la perception et le
+   * générateur d’images y restent servis, avec leur jeton.
+   */
+  trustLoopback?: boolean;
 }
 
 /** Mot de passe écrit par `npm run setup` et `.env.example`, à changer après l’installation. */
 export const DEFAULT_ADMIN_PASSWORD = 'cornelius';
+
+/** CORNELIUS_SUPERVISED=1 : un superviseur autre que systemd (add-on Home Assistant) relance le serveur. */
+export function explicitlySupervised(env: NodeJS.ProcessEnv = process.env): boolean {
+  return ['1', 'true', 'oui', 'yes'].includes(
+    (env.CORNELIUS_SUPERVISED ?? '').trim().toLowerCase(),
+  );
+}
+
+/**
+ * CORNELIUS_LIVE_BASE_URL : http(s), sans identifiants, requête ni fragment ; la barre finale
+ * est retirée. Vide : OpenAI. Une valeur invalide arrête le démarrage plutôt que d’être ignorée.
+ */
+export function liveBaseUrl(value: string | undefined): string | undefined {
+  if (!value?.trim()) return undefined;
+  const error = liveBaseUrlError(value);
+  if (error) throw new Error(`CORNELIUS_LIVE_BASE_URL : ${error}`);
+  return normalizeLiveBaseUrl(value);
+}
 
 export function loadConfig(): AppConfig & { port: number } {
   const adminPassword = process.env.CORNELIUS_ADMIN_PASSWORD ?? '';
@@ -55,6 +106,9 @@ export function loadConfig(): AppConfig & { port: number } {
   const httpsPort = Number(process.env.CORNELIUS_HTTPS_PORT ?? port + 443);
   if (!Number.isInteger(httpsPort) || httpsPort < 1024 || httpsPort > 65535 || httpsPort === port)
     throw new Error('CORNELIUS_HTTPS_PORT invalide.');
+  const devPort = Number(process.env.CORNELIUS_DEV_PORT ?? 5173);
+  if (!Number.isInteger(devPort) || devPort < 1024 || devPort > 65535 || devPort === port)
+    throw new Error('CORNELIUS_DEV_PORT invalide.');
   return {
     port,
     loginRateLimit,
@@ -76,11 +130,22 @@ export function loadConfig(): AppConfig & { port: number } {
     openaiKey: process.env.OPENAI_API_KEY || undefined,
     perceptionToken: process.env.CORNELIUS_PERCEPTION_TOKEN || undefined,
     imageGenerationToken: process.env.CORNELIUS_IMAGE_GENERATION_TOKEN || undefined,
+    triggerToken: process.env.CORNELIUS_TRIGGER_TOKEN?.trim() || undefined,
+    liveBaseUrl: liveBaseUrl(process.env.CORNELIUS_LIVE_BASE_URL),
     meteoConceptToken: process.env.CORNELIUS_METEO_CONCEPT_TOKEN || undefined,
     primApiKey: process.env.CORNELIUS_PRIM_API_KEY || undefined,
     modulesDir: externalAddonsRoot(),
+    managedModulesDir: resolve(process.env.CORNELIUS_MANAGED_MODULES_DIR?.trim() || 'data/modules'),
+    updatesManagedExternally: explicitlySupervised(),
+    autoUpdateCheck: ['1', 'true', 'oui', 'yes'].includes(
+      (process.env.CORNELIUS_UPDATE_CHECK ?? '0').trim().toLowerCase(),
+    ),
     timeZone: process.env.CORNELIUS_TIMEZONE?.trim() || undefined,
     machine: detectMachine(),
+    supervised: Boolean(process.env.INVOCATION_ID) || explicitlySupervised(),
+    trustLoopback: !['0', 'false', 'non', 'no'].includes(
+      (process.env.CORNELIUS_TRUST_LOOPBACK ?? '1').trim().toLowerCase(),
+    ),
     adminPassword,
     databasePath:
       process.env.CORNELIUS_DATABASE === ':memory:'
@@ -89,8 +154,8 @@ export function loadConfig(): AppConfig & { port: number } {
     origins: [
       `http://127.0.0.1:${port}`,
       `http://localhost:${port}`,
-      'http://127.0.0.1:5173',
-      'http://localhost:5173',
+      `http://127.0.0.1:${devPort}`,
+      `http://localhost:${devPort}`,
     ],
     secureCookies: false,
     staticRoot: resolve('dist/web'),

@@ -13,6 +13,11 @@ export interface SatelliteSettings {
    * la parole. Seulement avec un satellite qui annule l’écho ; sinon, il s’entendrait.
    */
   attentive: boolean;
+  /**
+   * Fin de parole propre à ce satellite, en millisecondes (3 à 300 s) ; null : le délai du
+   * foyer (Quand il écoute → Fin de parole). Une chambre peut fermer plus vite qu’un bureau.
+   */
+  silenceCloseMs: number | null;
 }
 
 /** Un satellite audio tel que l’administration le voit (jamais son jeton). */
@@ -32,6 +37,8 @@ export interface SatelliteView extends SatelliteSettings {
 
 /** Un satellite neuf, connecté sans jeton, qui attend qu’on l’associe. */
 export interface PendingSatelliteView {
+  /** Identifiant temporaire de la demande, unique à cette connexion. */
+  requestId: string;
   /** Nom sur le réseau (cornelius-satellite-xxxxxx), aussi imprimé dans son journal série. */
   device: string;
   firmware: string;
@@ -41,14 +48,6 @@ export interface PendingSatelliteView {
 
 export const SATELLITE_NAME_MAX = 40;
 export const SATELLITE_LED_COLOR_PATTERN = '^#[0-9a-f]{6}$';
-
-export const DEFAULT_SATELLITE_SETTINGS: Readonly<SatelliteSettings> = {
-  volume: 70,
-  ledColor: '#00ffb4',
-  ledBrightness: 6,
-  nightLight: false,
-  attentive: false,
-};
 
 /** Couleurs proposées dans l’administration (l’ambre, le rouge et l’orange restent aux alertes). */
 export const SATELLITE_LED_PRESETS: readonly { color: string; label: string }[] = [

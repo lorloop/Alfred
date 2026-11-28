@@ -1,5 +1,6 @@
 import type { VoiceProvider } from '../shared/voice-provider.js';
 import { DEFAULT_CARD_SETTINGS, type CardSettings } from '../shared/cards.js';
+import { ORB_SCALE_DEFAULT } from '../shared/display.js';
 import { DEFAULT_LIVE_VOICE, type LiveVoice } from '../shared/voices.js';
 import { DEFAULT_SCREENSAVER, type ScreensaverSettings } from '../shared/screensaver.js';
 import { openingFromSettings, settingsForOpening, type Opening } from '../shared/opening.js';
@@ -14,6 +15,7 @@ import {
   isDelegationMode,
   type DelegationMode,
 } from '../shared/delegation.js';
+import { isDelegationModel } from '../shared/live-endpoint.js';
 import {
   DEFAULT_ADMISSION_SOUND,
   isAdmissionSound,
@@ -69,6 +71,8 @@ export interface SessionPreferencesStore {
   setCardSettings?(settings: CardSettings): void;
   getDelegationMode?(): DelegationMode;
   setDelegationMode?(mode: DelegationMode): void;
+  getDelegationModel?(): string;
+  setDelegationModel?(model: string): void;
   getAdmissionSound?(): AdmissionSound;
   setAdmissionSound?(settings: AdmissionSound): void;
   getWebSearchEnabled?(): boolean;
@@ -79,6 +83,8 @@ export interface SessionPreferencesStore {
   setKnownPeopleOnly?(enabled: boolean): void;
   getSilenceClose?(): SilenceClose;
   setSilenceClose?(settings: SilenceClose): void;
+  getReplyClose?(): boolean;
+  setReplyClose?(enabled: boolean): void;
   getVoiceRecognition?(): boolean;
   setVoiceRecognition?(enabled: boolean): void;
   getScreensaver?(): ScreensaverSettings;
@@ -110,6 +116,11 @@ const limits = {
 // Une deuxième personne doit être vue sur deux observations consécutives (mode vie privée).
 const privacyConfirmFrames = 2;
 const voiceOutputGraceMs = 900;
+/**
+ * Fermeture après la première réponse : calme à attendre une fois la réponse finie, pour qu’un
+ * outil qui se termine ne ferme pas la conversation avant la suite de la réponse.
+ */
+const replyCloseGraceMs = 2_000;
 // Mode voix : délai laissé à la caméra pour reconnaître la personne après le mot d’appel.
 const voiceIdentityWindowMs = 8000;
 
@@ -120,6 +131,11 @@ const voiceIdentityWindowMs = 8000;
 type OpenSource = 'automatic' | 'manual' | 'wake' | 'resume' | 'satellite';
 const satelliteMembersDiagnostic =
   'Satellite : l’ouverture est réservée aux membres reconnus, qu’un satellite ne peut pas voir.';
+const privacyDiagnostic = 'Mode vie privée : plusieurs personnes détectées.';
+const mirrorClosedDiagnostic = 'Ouvrez le miroir pour démarrer une session.';
+const voiceInactiveDiagnostic =
+  'Activez la voix sur le miroir pour autoriser le microphone et le son.';
+const refusedResultPrefix = 'Résultat refusé : ';
 const unknownPersonDiagnostic =
   'Personne non reconnue : seules les personnes du foyer ouvrent une conversation.';
 
@@ -149,6 +165,15 @@ export class SessionController {
 
   setAmbientProjection(project: (state: MirrorState) => MirrorState['ambientDisplays']): void {
     this.ambientProjection = project;
+  }
+  private alarmsProjection: ((state: MirrorState) => MirrorState['alarms']) | null = null;
+  setAlarmsProjection(project: (state: MirrorState) => MirrorState['alarms']): void {
+    this.alarmsProjection = project;
+  }
+  private playerProjection: (() => MirrorState['player']) | null = null;
+  /** Ce qui joue sur le miroir, diffusé avec l’état (lecteur audio des modules). */
+  setPlayerProjection(project: () => MirrorState['player']): void {
+    this.playerProjection = project;
   }
   private voice: VoiceActivity = { phase: 'idle', startedAt: 0, endsAt: null };
   private setup: MirrorSetup = { openaiKey: false, perception: false };
@@ -225,7 +250,7 @@ export class SessionController {
   private privacyMode = false;
   private wakeWordEnabled = false;
   private advancedAudioBuffer = false;
-  private orbScale = 100;
+  private orbScale = ORB_SCALE_DEFAULT;
   private voiceProvider: VoiceProvider = 'openai';
   private screensaver: ScreensaverSettings = { ...DEFAULT_SCREENSAVER };
   private screensaverImages = { count: 0, revision: '' };
@@ -236,7 +261,13 @@ export class SessionController {
   private greeting: GreetingMode = DEFAULT_GREETING_MODE;
   private knownPeopleOnly = false;
   private silenceClose: SilenceClose = { ...DEFAULT_SILENCE_CLOSE };
+  // Fin de parole du satellite de la conversation en cours (null : celle du foyer).
+  private satelliteSilenceMs: number | null = null;
   private voiceRecognition = false;
+  private replyClose = false;
+  // Fermeture après la première réponse : la personne a parlé, puis Cornelius lui a répondu.
+  private userTurnHeard = false;
+  private replyHeard = false;
   // Fin sur silence devant le miroir : seul un regard détourné puis revenu rouvre la conversation.
   private gazeBreakRequired = false;
   // Mode voix : fin de la fenêtre pendant laquelle la caméra peut rattacher un profil.
@@ -244,6 +275,8 @@ export class SessionController {
   /** Première image de la caméra reçue depuis l’ouverture : le délai de reconnaissance part d’elle. */
   private voiceIdentityCameraSeen = false;
   private delegationMode = DEFAULT_DELEGATION_MODE;
+  /** Modèle de délégation imposé ; vide : celui du mode. */
+  private delegationModel = '';
   private wakeWordReady = false;
   private wakeWordDetail: string | null = 'Modèle Cornelius indisponible.';
   private silenceSince: number | null = null;
@@ -271,7 +304,7 @@ export class SessionController {
       this.session.mode === 4 || (preferences?.getWakeWordEnabled?.() ?? false);
     if (this.session.mode === 4) preferences?.setWakeWordEnabled?.(true);
     this.advancedAudioBuffer = preferences?.getAdvancedAudioBuffer?.() ?? false;
-    this.orbScale = preferences?.getOrbScale?.() ?? 100;
+    this.orbScale = preferences?.getOrbScale?.() ?? ORB_SCALE_DEFAULT;
     this.voiceProvider = preferences?.getVoiceProvider?.() ?? 'openai';
     this.screensaver = { ...(preferences?.getScreensaver?.() ?? DEFAULT_SCREENSAVER) };
     this.speechVoice = preferences?.getSpeechVoice?.() ?? DEFAULT_LIVE_VOICE;
@@ -282,7 +315,9 @@ export class SessionController {
     this.knownPeopleOnly = preferences?.getKnownPeopleOnly?.() ?? false;
     this.silenceClose = { ...(preferences?.getSilenceClose?.() ?? DEFAULT_SILENCE_CLOSE) };
     this.voiceRecognition = preferences?.getVoiceRecognition?.() ?? false;
+    this.replyClose = preferences?.getReplyClose?.() ?? false;
     this.delegationMode = preferences?.getDelegationMode?.() ?? DEFAULT_DELEGATION_MODE;
+    this.delegationModel = preferences?.getDelegationModel?.() ?? '';
     this.timings = { ...(preferences?.getPresenceTimings?.() ?? DEFAULT_PRESENCE_TIMINGS) };
   }
 
@@ -370,12 +405,25 @@ export class SessionController {
     return this.voiceRecognition;
   }
 
-  wakeWordState(): MirrorState['wakeWord'] {
-    return {
-      enabled: this.wakeWordEnabled,
-      ready: this.wakeWordReady,
-      detail: this.wakeWordDetail,
-    };
+  // Accesseurs légers : `snapshot()` relit les profils en base et clone tout l’état, ce qui
+  // est trop cher pour lire un seul champ à chaque appel d’outil ou événement Live.
+  /** Profil actif de la conversation, tel que publié dans `activeProfile`. */
+  activeProfile(): Readonly<Profile> | null {
+    return this.profile;
+  }
+
+  /** Cartes affichées, celle du dessus en premier, telles que publiées dans `cards`. */
+  displayedCards(): readonly Readonly<DisplayCard>[] {
+    const now = this.now();
+    return this.cards.filter((card) => card.expiresAt > now && this.current(card));
+  }
+
+  voicePhase(): VoiceActivity['phase'] {
+    return this.voice.phase;
+  }
+
+  getDelegationMode(): DelegationMode {
+    return this.delegationMode;
   }
 
   /** La veille écoute « Cornelius » : un arrêt manuel ne l’éteint pas, le mot le lève. */
@@ -415,10 +463,12 @@ export class SessionController {
       cardSettings: { ...this.cardSettings },
       admissionSound: { ...this.admissionSound },
       delegationMode: this.delegationMode,
+      delegationModel: this.delegationModel,
       webSearchEnabled: this.webSearch,
       greeting: this.greeting,
       knownPeopleOnly: this.knownPeopleOnly,
       silenceClose: { ...this.silenceClose },
+      replyClose: this.replyClose,
       voiceRecognition: this.voiceRecognition,
       opening: this.opening(),
       wakeWord: {
@@ -476,6 +526,9 @@ export class SessionController {
       diagnostic: this.diagnostic,
     };
     state.ambientDisplays = this.ambientProjection?.(state) ?? [];
+    const alarms = this.alarmsProjection?.(state);
+    if (alarms) state.alarms = alarms;
+    if (this.playerProjection) state.player = this.playerProjection() ?? null;
     return structuredClone({
       schemaVersion: 1,
       type: 'state',
@@ -517,8 +570,11 @@ export class SessionController {
   setBrowserAudioReady(ready: boolean): void {
     if (this.browserAudioReady === ready) return;
     this.browserAudioReady = ready;
-    if (!ready) this.close('Préparation du microphone sur le miroir.');
-    else this.resumeAutomatic();
+    // Une conversation de satellite ne passe pas par le navigateur : recharger le miroir ou
+    // l’ouvrir dans un autre onglet ne la coupe pas (comme dans tick()).
+    if (!ready) {
+      if (!this.satelliteSession()) this.close('Préparation du microphone sur le miroir.');
+    } else this.resumeAutomatic();
     this.publish();
   }
 
@@ -547,6 +603,16 @@ export class SessionController {
     this.publish();
   }
 
+  /**
+   * Écarte les observations tardives d’un worker remplacé. La liste est bornée : une
+   * perception qui redémarre en boucle ne doit pas la faire grossir sans fin.
+   */
+  private retireProducer(producerBootId: string): void {
+    this.retiredProducers.add(producerBootId);
+    if (this.retiredProducers.size > 64)
+      this.retiredProducers.delete(this.retiredProducers.values().next().value!);
+  }
+
   observe(input: PerceptionObservation): boolean {
     const now = this.now();
     if (
@@ -569,7 +635,7 @@ export class SessionController {
     this.rawObservation = structuredClone(input);
     for (const listener of this.perceptionListeners) listener();
     if (previous && previous.producerBootId !== input.producerBootId) {
-      this.retiredProducers.add(previous.producerBootId);
+      this.retireProducer(previous.producerBootId);
       this.resetPresence();
       this.close('Perception redémarrée.');
       this.changeProfile(null, 'household', false);
@@ -679,9 +745,7 @@ export class SessionController {
   ): void {
     if (previous && previous.producerBootId !== input.producerBootId) {
       // Chaque conversation rallume la caméra : les images d’avant ne reviennent jamais.
-      this.retiredProducers.add(previous.producerBootId);
-      if (this.retiredProducers.size > 64)
-        this.retiredProducers.delete(this.retiredProducers.values().next().value!);
+      this.retireProducer(previous.producerBootId);
     }
     this.rawObservation = structuredClone(input);
     this.observation = structuredClone(input);
@@ -988,6 +1052,9 @@ export class SessionController {
   getSpeechVoice(): LiveVoice {
     return this.speechVoice;
   }
+  getDelegationModel(): string {
+    return this.delegationModel;
+  }
 
   setOrbScale(scale: number): void {
     if (this.orbScale === scale) return;
@@ -1078,6 +1145,12 @@ export class SessionController {
     this.publish();
   }
 
+  setReplyClose(enabled: boolean): void {
+    this.preferences?.setReplyClose?.(enabled);
+    this.replyClose = enabled;
+    this.publish();
+  }
+
   /**
    * Applique l’ouverture choisie (déclencheur et public) en une fois. L’ordre évite une
    * ouverture intermédiaire : le public est fixé avant que le mot d’appel ne soit retiré.
@@ -1128,6 +1201,20 @@ export class SessionController {
     this.publish();
   }
 
+  /** Modèle de délégation imposé (vide : celui du mode) ; termine la conversation en cours. */
+  setDelegationModel(model: string): void {
+    if (!isDelegationModel(model)) throw new Error('Modèle de délégation invalide.');
+    if (this.delegationModel === model) return;
+    this.preferences?.setDelegationModel?.(model);
+    this.delegationModel = model;
+    this.session.contextVersion++;
+    if (['connecting', 'ready', 'closing'].includes(this.session.phase)) {
+      this.reopenAfterClose = null;
+      this.close('Modèle de délégation modifié.');
+    }
+    this.publish();
+  }
+
   setWakeWordAvailability(ready: boolean, detail: string | null): void {
     if (this.wakeWordReady === ready && this.wakeWordDetail === detail) return;
     this.wakeWordReady = ready;
@@ -1164,7 +1251,13 @@ export class SessionController {
    * conversation est déjà en cours, ou si l’ouverture est réservée aux membres du foyer et que
    * le satellite n’est rattaché à personne (il ne voit personne).
    */
-  satelliteWake(satellite: { id: string; name: string; profileId?: string | null }): boolean {
+  satelliteWake(satellite: {
+    id: string;
+    name: string;
+    profileId?: string | null;
+    /** Fin de parole propre au satellite ; null ou absent : celle du foyer. */
+    silenceCloseMs?: number | null;
+  }): boolean {
     if (!this.isWakeListening()) return false;
     const profile = satellite.profileId ? this.profiles.get(satellite.profileId) : null;
     if ((this.session.mode === 2 || this.knownPeopleOnly) && !profile) {
@@ -1183,6 +1276,7 @@ export class SessionController {
     if (this.diagnostic === satelliteMembersDiagnostic) this.diagnostic = null;
     this.startupWakeAt = this.now();
     this.changeProfile(profile, profile ? 'explicit' : 'household', false);
+    this.satelliteSilenceMs = satellite.silenceCloseMs ?? null;
     this.admit('satellite', 'satellite:' + satellite.id, {
       id: satellite.id,
       name: satellite.name,
@@ -1227,14 +1321,37 @@ export class SessionController {
     return this.engagementId === null ? null : `engaged:${this.engagementId}`;
   }
 
+  /** Plusieurs personnes devant la caméra alors que le mode vie privée l’interdit. */
+  private crowdedPrivacy(): boolean {
+    // La voix seule ne dispose pas d'une observation vidéo pour compter les personnes.
+    return (
+      this.session.mode !== 4 && this.privacyMode && (this.observation?.people.length ?? 0) > 1
+    );
+  }
+
+  /**
+   * Efface un diagnostic d’admission dont la cause a disparu (miroir rouvert, voix activée,
+   * personne seule). Sans cela il restait publié jusqu’à la prochaine conversation, et un
+   * déclencheur externe le renvoyait comme raison d’un refus qui n’en dépendait plus.
+   */
+  private settleDiagnostic(): void {
+    if (
+      (this.diagnostic === privacyDiagnostic && !this.crowdedPrivacy()) ||
+      (this.diagnostic === mirrorClosedDiagnostic && this.browserHealthy()) ||
+      (this.diagnostic === voiceInactiveDiagnostic &&
+        (!this.browserHealthy() || this.browserAudioReady))
+    )
+      this.diagnostic = null;
+  }
+
   private maybeOpen(source: OpenSource = 'automatic'): void {
+    this.settleDiagnostic();
     if (['connecting', 'ready', 'closing'].includes(this.session.phase) || this.session.manualStop)
       return;
     // Le mot d’appel est exigé (toujours vrai sans caméra en veille) : la présence seule n’ouvre pas.
     if (this.wakeWordEnabled && source === 'automatic') return;
-    // La voix seule ne dispose pas d'une observation vidéo pour compter les personnes.
-    if (this.session.mode !== 4 && this.privacyMode && (this.observation?.people.length ?? 0) > 1) {
-      this.diagnostic = 'Mode vie privée : plusieurs personnes détectées.';
+    if (this.crowdedPrivacy()) {
+      this.diagnostic = privacyDiagnostic;
       return;
     }
     const trigger = this.triggerKey(source);
@@ -1249,11 +1366,11 @@ export class SessionController {
     }
     if (trigger === null || (source === 'automatic' && this.consumedTrigger === trigger)) return;
     if (!this.browserHealthy()) {
-      this.diagnostic = 'Ouvrez le miroir pour démarrer une session.';
+      this.diagnostic = mirrorClosedDiagnostic;
       return;
     }
     if (!this.browserAudioReady) {
-      this.diagnostic = 'Activez la voix sur le miroir pour autoriser le microphone et le son.';
+      this.diagnostic = voiceInactiveDiagnostic;
       return;
     }
     const unavailable = this.transport.unavailableReason?.();
@@ -1380,6 +1497,8 @@ export class SessionController {
 
   private resetSilence(): void {
     this.silenceSince = null;
+    this.userTurnHeard = false;
+    this.replyHeard = false;
     this.userSpeaking = false;
     this.assistantBusy = false;
     this.assistantOutputUntil = null;
@@ -1405,14 +1524,26 @@ export class SessionController {
 
   sessionClosed(interactionId: string): void {
     if (interactionId !== this.session.interactionId) return;
-    const seconds = Math.ceil((this.now() - (this.session.startedAt ?? this.now())) / 1000);
-    this.measure?.('cloture', {
-      seconds,
-      reason: this.session.reason,
-      interactionId,
-    });
+    this.measureClosure();
     this.release();
     this.publish();
+  }
+
+  /** Conversation fermée, acquittée ou libérée par le chien de garde : mesurée une fois. */
+  private measureClosure(): void {
+    const { interactionId, startedAt, readyAt } = this.session;
+    if (!interactionId) return;
+    try {
+      this.measure?.('cloture', {
+        seconds: Math.ceil((this.now() - (startedAt ?? this.now())) / 1000),
+        reason: this.session.reason,
+        interactionId,
+        // Une création refusée par le fournisseur n’a jamais été prête : rien à compter.
+        ready: readyAt !== null && readyAt !== undefined,
+      });
+    } catch {
+      // Une mesure qui échoue (base pleine ou verrouillée) n’empêche jamais la libération.
+    }
   }
 
   /** Retour au repos après la clôture confirmée ou abandonnée ; relance si elle était demandée. */
@@ -1431,6 +1562,8 @@ export class SessionController {
       satellite: null,
     };
     this.cards = [];
+    // Un résultat refusé concernait cette conversation : il ne dit plus rien une fois finie.
+    if (this.diagnostic?.startsWith(refusedResultPrefix)) this.diagnostic = null;
     this.webSearchActive = false;
     this.closingAt = null;
     this.voiceIdentityUntil = null;
@@ -1472,7 +1605,7 @@ export class SessionController {
     replace = false,
   ): boolean {
     if (!validators.lunaCard(content)) {
-      this.diagnostic = 'Résultat refusé : périmé, déjà traité ou hors du profil actif.';
+      this.diagnostic = refusedResultPrefix + 'périmé, déjà traité ou hors du profil actif.';
       this.publish();
       return false;
     }
@@ -1481,7 +1614,7 @@ export class SessionController {
 
   showImageCard(scope: Scope, callId: string, content: unknown, validUntil: number): boolean {
     if (!validators.imageCard(content)) {
-      this.diagnostic = 'Résultat refusé : image générée invalide.';
+      this.diagnostic = refusedResultPrefix + 'image générée invalide.';
       this.publish();
       return false;
     }
@@ -1549,7 +1682,7 @@ export class SessionController {
     sourceTitles: Record<string, string> = {},
   ): boolean {
     if (!validators.moduleCard(content)) {
-      this.diagnostic = 'Résultat refusé : carte de module invalide.';
+      this.diagnostic = refusedResultPrefix + 'carte de module invalide.';
       this.publish();
       return false;
     }
@@ -1595,7 +1728,7 @@ export class SessionController {
       (afterCardId !== undefined &&
         (this.cards[0]?.id !== afterCardId || this.cards[0].expiresAt <= this.now()))
     ) {
-      this.diagnostic = 'Résultat refusé : périmé, déjà traité ou hors du profil actif.';
+      this.diagnostic = refusedResultPrefix + 'périmé, déjà traité ou hors du profil actif.';
       this.publish();
       return false;
     }
@@ -1629,8 +1762,13 @@ export class SessionController {
     return true;
   }
 
-  /** Minuterie de silence : toujours en mode voix, sur option dans les modes caméra. */
+  /** Suivi de la parole : pour la fin sur silence ou la fermeture après la première réponse. */
   silenceTracking(): boolean {
+    return this.silenceClosing() || this.replyClose;
+  }
+
+  /** Fin sur silence : toujours en mode voix, sur option dans les modes caméra. */
+  private silenceClosing(): boolean {
     return (
       this.session.mode === 4 ||
       this.silenceClose.enabled ||
@@ -1640,6 +1778,7 @@ export class SessionController {
   }
 
   private silenceDelay(): number {
+    if (this.satelliteSession() && this.satelliteSilenceMs !== null) return this.satelliteSilenceMs;
     return this.silenceClose.delayMs;
   }
 
@@ -1649,8 +1788,10 @@ export class SessionController {
       return false;
     if (this.userSpeaking === speaking) return true;
     this.userSpeaking = speaking;
-    if (speaking) this.silenceSince = null;
-    else if (!this.assistantBusy && this.assistantOutputUntil === null)
+    if (speaking) {
+      this.silenceSince = null;
+      this.userTurnHeard = true;
+    } else if (!this.assistantBusy && this.assistantOutputUntil === null)
       this.silenceSince = this.now();
     return true;
   }
@@ -1658,6 +1799,7 @@ export class SessionController {
   setAssistantBusy(scope: Scope, busy: boolean): boolean {
     if (!this.current(scope) || this.session.phase !== 'ready' || !this.silenceTracking())
       return false;
+    if (busy && this.userTurnHeard) this.replyHeard = true;
     if (this.assistantBusy === busy) return true;
     this.assistantBusy = busy;
     if (!busy && !this.userSpeaking && this.assistantOutputUntil === null)
@@ -1671,6 +1813,7 @@ export class SessionController {
       return false;
     this.assistantOutputUntil = this.now() + voiceOutputGraceMs;
     this.silenceSince = null;
+    if (this.userTurnHeard) this.replyHeard = true;
     return true;
   }
 
@@ -1678,6 +1821,7 @@ export class SessionController {
   noteUserTranscript(scope: Scope): boolean {
     if (!this.current(scope) || this.session.phase !== 'ready' || !this.silenceTracking())
       return false;
+    this.userTurnHeard = true;
     if (!this.userSpeaking && !this.assistantBusy && this.assistantOutputUntil === null)
       this.silenceSince = this.now();
     return true;
@@ -1702,16 +1846,24 @@ export class SessionController {
     return true;
   }
 
-  private silenceExpired(now: number): boolean {
+  private quietFor(now: number, delayMs: number): boolean {
     return (
       this.session.phase === 'ready' &&
-      this.silenceTracking() &&
       !this.userSpeaking &&
       !this.assistantBusy &&
       this.assistantOutputUntil === null &&
       this.silenceSince !== null &&
-      now - this.silenceSince >= this.silenceDelay()
+      now - this.silenceSince >= delayMs
     );
+  }
+
+  private silenceExpired(now: number): boolean {
+    return this.silenceClosing() && this.quietFor(now, this.silenceDelay());
+  }
+
+  /** La personne a parlé, Cornelius a répondu, et plus rien ne se dit depuis. */
+  private replyFinished(now: number): boolean {
+    return this.replyClose && this.replyHeard && this.quietFor(now, replyCloseGraceMs);
   }
 
   /**
@@ -1719,7 +1871,7 @@ export class SessionController {
    * « Cornelius » suffit à rouvrir ; sinon il faut détourner le regard puis regarder à nouveau
    * le miroir (ou partir et revenir), pour ne pas rouvrir en boucle devant le même visage.
    */
-  private closeAfterSilence(): void {
+  private closeAfterSilence(reason = 'Fin de conversation après silence.'): void {
     if (!this.wakeWordEnabled) {
       this.engagedSince = null;
       this.engagementId = null;
@@ -1728,7 +1880,7 @@ export class SessionController {
       this.gazeBreakRequired = true;
       this.consumedTrigger = null;
     }
-    this.close('Fin de conversation après silence.');
+    this.close(reason);
   }
 
   tick(): void {
@@ -1739,10 +1891,9 @@ export class SessionController {
       if (!this.userSpeaking && !this.assistantBusy) this.silenceSince = outputEndedAt;
     }
     // Satellite : ni caméra ni navigateur dans sa pièce, seul le silence termine la conversation.
-    if (this.satelliteSession()) {
-      if (this.silenceExpired(now)) this.close('Fin de conversation après silence.');
-    } else if (this.session.mode === 4) {
-      if (this.silenceExpired(now)) this.close('Fin de conversation après silence.');
+    if (this.satelliteSession() || this.session.mode === 4) {
+      if (this.replyFinished(now)) this.close('Fin de conversation après la réponse.');
+      else if (this.silenceExpired(now)) this.close('Fin de conversation après silence.');
     } else {
       if (!this.sensorHealthy()) {
         this.resetPresence();
@@ -1767,7 +1918,9 @@ export class SessionController {
         this.reengagementRequired = true;
         this.consumedTrigger = null;
         this.close('Fin d’engagement.');
-      } else if (this.silenceExpired(now)) this.closeAfterSilence();
+      } else if (this.replyFinished(now))
+        this.closeAfterSilence('Fin de conversation après la réponse.');
+      else if (this.silenceExpired(now)) this.closeAfterSilence();
     }
     if (!this.satelliteSession() && !this.browserHealthy())
       this.close('Le navigateur ne répond plus.');
@@ -1782,9 +1935,11 @@ export class SessionController {
     }
     if (this.session.phase === 'closing' && now - this.closingAt! >= limits.closeMs) {
       // No acknowledgement from the provider: release the session locally and stay available.
+      this.measureClosure();
       this.release('Clôture non confirmée.');
     }
     this.cards = this.cards.filter((card) => card.expiresAt > now && this.current(card));
+    this.settleDiagnostic();
     this.publish();
   }
 }
